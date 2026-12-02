@@ -603,3 +603,72 @@ async fn file_to_a_local_user() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A command to our own node is answered here: replies come as
+/// `command.reply` events, nothing goes out on a link.
+#[tokio::test(flavor = "multi_thread")]
+async fn command_to_own_node_answered_here() {
+    if me().is_empty() || me().len() > 8 {
+        eprintln!("SKIPPED: login not usable as NJE user");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("njord-api-own-{}", std::process::id()));
+    let socket = dir.join("njord.sock");
+    let port = free_port();
+    let stop = start(port, &socket);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut p = Peer::connect(port, "PEER", "NJTEST").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let client = njord_client::Client::new(&socket);
+    let c = client.clone();
+    let (events, id) = tokio::task::spawn_blocking(move || {
+        let ev = c.events(Some(Duration::from_millis(200))).unwrap();
+        let id = c.command("njtest", "q sys").unwrap();
+        (ev, id)
+    })
+    .await
+    .unwrap();
+
+    let got = tokio::task::spawn_blocking(move || {
+        let mut ev = events;
+        let mut out = Vec::new();
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < end {
+            match ev.next_event() {
+                Ok(Some(v)) if v["type"] == "command.reply" => out.push(v),
+                _ => {}
+            }
+        }
+        out
+    })
+    .await
+    .unwrap();
+    assert!(!got.is_empty(), "no replies");
+    for v in &got {
+        assert_eq!(v["request_id"], id);
+        assert_eq!(v["from_node"], "NJTEST");
+        assert_eq!(v["user"], me());
+        assert_eq!(v["ambiguous"], false);
+    }
+    assert!(
+        got.iter()
+            .any(|v| v["text"].as_str().unwrap().contains("PEER")),
+        "Q SYS should list the link: {got:?}"
+    );
+
+    let c = client.clone();
+    let st = tokio::task::spawn_blocking(move || c.command_status(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(st["replies"].as_array().unwrap().len(), got.len());
+
+    // Nothing went out to the partner.
+    p.pump(Duration::from_millis(300)).await;
+    assert!(p.replies.is_empty(), "{:?}", p.replies.len());
+
+    stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

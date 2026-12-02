@@ -106,6 +106,12 @@ pub enum Request {
     /// A held file its origin user sent elsewhere (TRANSFER), rewritten
     /// in the spool: handle it as if it had just arrived.
     Transferred(Box<crate::spool::FileMeta>),
+    /// Output of an operator program run for a command to our own node.
+    LocalReplies {
+        request_id: u64,
+        user: String,
+        lines: Vec<String>,
+    },
 }
 
 /// What the router takes over on reload (`lib.rs` has the rest).
@@ -996,6 +1002,11 @@ impl Router {
         match r {
             Request::Reload(r) => self.reload(*r),
             Request::Transferred(f) => self.arrived(*f, true),
+            Request::LocalReplies {
+                request_id,
+                user,
+                lines,
+            } => self.local_replies(request_id, &user, lines),
             Request::Message {
                 from_user,
                 to_node,
@@ -1026,6 +1037,11 @@ impl Router {
                 // Upper case, as CMS does for SMSG RSCS CMD: RSCS rejects
                 // "q sys" with "Invalid command q" (DEARN, 2026-11-20).
                 let text = text.to_uppercase();
+                if to_node == self.node {
+                    let id = self.local_command(from_user, text);
+                    let _ = reply.send(Ok(id));
+                    return;
+                }
                 let res = Nmr::command(&self.node, &from_user, &to_node, &text)
                     .ok_or_else(|| "command too long or names invalid".to_string())
                     .and_then(|n| self.send_to(n))
@@ -1139,6 +1155,91 @@ impl Router {
                     send_lines(&node, &from_node, reply_to.as_deref(), lines, &back, &tx);
                 });
             }
+        }
+    }
+}
+
+impl Router {
+    /// A command an API user sent to our own node: answered here, as RSCS
+    /// does for `SMSG RSCS CMD <own node> ...`, with the replies as
+    /// `command.reply` events instead of going out and back over a link.
+    fn local_command(&mut self, user: String, text: String) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        info!(from = %user, text = %text, request_id = id, "command for this node, answered here");
+        self.pending.push(PendingCommand {
+            request_id: id,
+            user: user.clone(),
+            node: self.node.clone(),
+            text: text.clone(),
+            sent: events::now(),
+            sent_at: Instant::now(),
+            replies: Vec::new(),
+        });
+        let node = self.node.clone();
+        if let Some(lines) = self.held_command(&user, &node, &text) {
+            self.local_replies(id, &user, lines);
+            return id;
+        }
+        match commands::dispatch(&self.snapshot(), &self.own, &user, &node, &text) {
+            Reply::Lines(lines) => self.local_replies(id, &user, commands::clip(lines, 200)),
+            Reply::Program { index } => {
+                let c = self.own[index].clone();
+                let Some(back) = self.self_tx.clone() else {
+                    warn!(command = %text, "no router queue, program not run");
+                    return id;
+                };
+                tokio::spawn(async move {
+                    let lines = match commands::run_program(&c, &user, &node, &node, &text).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            warn!(command = %text, "program failed: {e}");
+                            vec![format!("Command failed at {node}")]
+                        }
+                    };
+                    let _ = back
+                        .send(Request::LocalReplies {
+                            request_id: id,
+                            user,
+                            lines,
+                        })
+                        .await;
+                });
+            }
+        }
+        id
+    }
+
+    /// Replies to a command for our own node, as events.
+    fn local_replies(&mut self, request_id: u64, user: &str, lines: Vec<String>) {
+        let node = self.node.clone();
+        let pending = self.pending.iter_mut().find(|p| p.request_id == request_id);
+        let Some(p) = pending else {
+            // Older than the reply window: deliver as plain messages.
+            for text in lines {
+                let time = events::now();
+                self.deliver(user, &time, &node, None, &text);
+                self.events.send(ApiEvent::MessageReceived {
+                    time,
+                    from_node: node.clone(),
+                    from_user: None,
+                    to_user: Some(user.to_string()),
+                    text,
+                    maybe_request_id: None,
+                });
+            }
+            return;
+        };
+        for text in lines {
+            p.replies.push(text.clone());
+            self.events.send(ApiEvent::CommandReply {
+                time: events::now(),
+                request_id,
+                user: p.user.clone(),
+                ambiguous: false,
+                from_node: node.clone(),
+                text,
+            });
         }
     }
 }

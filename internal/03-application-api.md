@@ -24,7 +24,7 @@ control (`/v1/links/{name}/start|stop|drain`), the events `file.failed`,
 | Operation | Purpose |
 |---|---|
 | `POST /v1/messages` | Message to `user@node` or to the console of a node |
-| `POST /v1/commands` | Command to a node. Immediate response with `request_id`; replies arrive as events |
+| `POST /v1/commands` | Command to a node: `{node, text}`. Immediate response with `request_id`; replies arrive as events. A command to our own node is answered by njord itself (as RSCS does for `SMSG RSCS CMD <own node>`), with the same `command.reply` events; nothing goes out on a link |
 | `GET /v1/commands/{id}` | Replies collected for a command so far |
 | `POST /v1/files` | Send a text file as VM SENDFILE (NETDATA punch): `{to: "USER@NODE", name, ftype, lines: [...], changed?: RFC 3339}`; returns `{id, link}`. Queued in `<spool_dir>/out/` until the partner completes it (C0). For a user on our own node it goes straight into the spool and returns `{id, local: true}`; an unknown login gives 422. Print/raw formats: not yet |
 | `GET /v1/outbox` | Queued files (own; operators all) |
