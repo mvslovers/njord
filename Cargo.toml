@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = ["crates/njord-proto", "crates/njordd", "crates/njord-client", "crates/njord"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

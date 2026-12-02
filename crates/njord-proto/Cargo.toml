@@ -1,0 +1,12 @@
+[package]
+name = "njord-proto"
+description = "NJE over TCP/IP (TCPNJE) protocol encoding and decoding, without I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

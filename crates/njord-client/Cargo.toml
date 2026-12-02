@@ -1,0 +1,13 @@
+[package]
+name = "njord-client"
+description = "Client for the njordd local API (HTTP over a Unix socket)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = "1"

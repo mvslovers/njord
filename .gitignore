@@ -1,0 +1,9 @@
+# Wire captures and their README contain public IPs, host names and real
+# file contents; they stay local. Tests that need them skip when absent.
+/testdata/captures/
+
+# Rust
+/target/
+
+# Host-specific notes and deploy files (test bed, HNETHUB); never in git.
+/local/

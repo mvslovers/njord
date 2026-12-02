@@ -1,0 +1,1325 @@
+//! One TCPNJE connection as a state machine without I/O.
+//!
+//! The caller feeds it bytes and timer ticks and carries out the returned
+//! [`Action`]s. Covers both TCP roles (client/server) and both NJE roles
+//! (primary/secondary). See `internal/10-wire-format.md`, sections 2 and 5.
+
+use njord_proto::buffer::{
+    FCS_ALL_ENABLED, LinkControl, NjeBuffer, NjeRecord, Payload, RecordType, fcs_allows, nccr_srcb,
+    rcb,
+};
+use njord_proto::control::{self, ControlRecord, Kind};
+use njord_proto::framing::{Block, Decoder};
+use njord_proto::nccr::{self, Signon, SignonKind};
+use njord_proto::nmr::Nmr;
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub local_node: String,
+    pub remote_node: String,
+    /// Largest buffer we accept (offered in signon).
+    pub buffer_size: u16,
+    /// First byte of NCCIFEAT we offer.
+    pub features: u8,
+    /// Limit for every wait during connection setup.
+    pub handshake_timeout: Duration,
+    /// Send a null buffer after this much send silence (None: never).
+    pub idle_null: Option<Duration>,
+    /// What we send after ACK when we connected.
+    pub hello: Hello,
+    /// Grant SYSOUT/SYSIN streams (there is a spool). Without, offers are
+    /// refused with B0.
+    pub accept_files: bool,
+}
+
+/// B0 reason for a refused stream offer: X'0C08' "stream drained"
+/// `[Z p.156]`. [unverified] on the wire; no capture shows a B0.
+pub const REFUSE_REASON: [u8; 2] = [0x0C, 0x08];
+
+/// The client's first link control sequence after ACK. `[Z p.213]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Hello {
+    /// SOH ENQ: we want to be primary (JES style; works with Hercules).
+    #[default]
+    SohEnq,
+    /// SYN NAK: either role; the server becomes primary (RSCS style).
+    SynNak,
+}
+
+/// Least time between two null buffers we send while waiting for the
+/// response signon, and how many we send at most.
+const NULL_GAP: Duration = Duration::from_secs(1);
+const MAX_SIGNON_NULLS: u32 = 30;
+
+/// Why a session ended. Logged as the link-down reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The peer answered our OPEN with NAK.
+    PeerNak(u8),
+    /// We rejected the peer's OPEN with NAK.
+    SentNak(u8),
+    PeerSignoff,
+    LocalStop,
+    Timeout(&'static str),
+    Protocol(String),
+}
+
+impl std::fmt::Display for CloseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloseReason::PeerNak(r) => write!(f, "peer sent NAK reason X'{r:02X}'"),
+            CloseReason::SentNak(r) => write!(f, "we sent NAK reason X'{r:02X}'"),
+            CloseReason::PeerSignoff => write!(f, "peer signed off"),
+            CloseReason::LocalStop => write!(f, "local stop"),
+            CloseReason::Timeout(w) => write!(f, "timeout waiting for {w}"),
+            CloseReason::Protocol(m) => write!(f, "protocol error: {m}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Signon complete.
+    Up {
+        primary: bool,
+        buffer_size: u16,
+        features: [u8; 4],
+        peer_node: String,
+    },
+    Nmr(Nmr),
+    /// A complete inbound SYSOUT/SYSIN object: all records of the stream,
+    /// raw, from job header to the record before EOF. Not acknowledged
+    /// yet: the caller stores it and then calls [`Session::file_stored`].
+    FileReceived {
+        stream_rcb: u8,
+        records: Vec<NjeRecord>,
+    },
+    /// The partner granted (A0), completed (C0) or refused (B0, with its
+    /// reason bytes) one of our outbound streams. After `StreamComplete`
+    /// of a file offered with [`Session::offer_file`] the partner has it.
+    StreamGranted(u8),
+    StreamComplete(u8),
+    StreamRefused {
+        stream_rcb: u8,
+        reason: Vec<u8>,
+    },
+    /// Something worth logging that does not end the session.
+    Note(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Send(Vec<u8>),
+    Event(Event),
+    /// Close the connection after sending everything before this action.
+    Close(CloseReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Client: OPEN sent, waiting for ACK/NAK.
+    AwaitAck,
+    /// Client: SOH ENQ sent, waiting for DLE ACK0.
+    ClientAwaitAck0,
+    /// Client: SYN NAK sent, waiting for the server's SOH ENQ.
+    ClientAwaitSohEnq,
+    /// Server: ACK sent, waiting for SOH ENQ or SYN NAK.
+    ServerAwaitLinkCtl,
+    /// Server: answered SYN NAK with SOH ENQ, waiting for DLE ACK0.
+    ServerAwaitAck0,
+    /// Secondary: waiting for the initial signon.
+    AwaitInitial,
+    /// Primary: initial signon sent, waiting for the response.
+    AwaitResponse,
+    Connected,
+    Closed,
+}
+
+impl State {
+    fn waiting_for(self) -> &'static str {
+        match self {
+            State::AwaitAck => "ACK",
+            State::ClientAwaitAck0 | State::ServerAwaitAck0 => "DLE ACK0",
+            State::ServerAwaitLinkCtl => "SOH ENQ or SYN NAK",
+            State::ClientAwaitSohEnq => "SOH ENQ",
+            State::AwaitInitial => "initial signon",
+            State::AwaitResponse => "response signon",
+            State::Connected | State::Closed => "nothing",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct InboundStream {
+    records: Vec<NjeRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutPhase {
+    /// Request (90) sent, waiting for A0 or B0.
+    Offered,
+    /// Granted, but the partner's FCS holds the stream.
+    Held,
+    /// All records and EOF sent, waiting for C0.
+    Sent,
+}
+
+#[derive(Debug)]
+struct OutboundStream {
+    stream_rcb: u8,
+    phase: OutPhase,
+    /// Records of the object, without EOF; emptied once sent.
+    records: Vec<NjeRecord>,
+}
+
+pub struct Session {
+    cfg: SessionConfig,
+    state: State,
+    decoder: Decoder,
+    deadline: Option<Instant>,
+    out_seq: u8,
+    in_seq: Option<u8>,
+    last_send: Instant,
+    inbound: std::collections::BTreeMap<u8, InboundStream>,
+    /// Streams received in full, waiting for the store before C0.
+    storing: std::collections::BTreeSet<u8>,
+    /// The one object we are sending, if any.
+    outbound: Option<OutboundStream>,
+    /// The partner's latest FCS.
+    peer_fcs: [u8; 2],
+    /// Buffer size agreed in signon.
+    agreed_buffer: u16,
+    /// A null buffer owed to the partner during signon (paced).
+    null_due: Option<Instant>,
+    signon_nulls: u32,
+}
+
+impl Session {
+    fn new(cfg: SessionConfig, state: State, now: Instant) -> Self {
+        let deadline = Some(now + cfg.handshake_timeout);
+        let agreed_buffer = cfg.buffer_size;
+        Session {
+            cfg,
+            state,
+            decoder: Decoder::new(),
+            deadline,
+            out_seq: 0,
+            in_seq: None,
+            last_send: now,
+            inbound: Default::default(),
+            storing: Default::default(),
+            outbound: None,
+            peer_fcs: FCS_ALL_ENABLED,
+            agreed_buffer,
+            null_due: None,
+            signon_nulls: 0,
+        }
+    }
+
+    /// We connected to the peer. `local_ip`/`peer_ip` go into OPEN as our
+    /// view of the addresses.
+    pub fn client(
+        cfg: SessionConfig,
+        local_ip: Ipv4Addr,
+        peer_ip: Ipv4Addr,
+        now: Instant,
+    ) -> (Self, Vec<Action>) {
+        let open = ControlRecord::new(
+            Kind::Open,
+            &cfg.local_node,
+            local_ip,
+            &cfg.remote_node,
+            peer_ip,
+            0,
+        )
+        .expect("node names are validated in the config");
+        let s = Session::new(cfg, State::AwaitAck, now);
+        (s, vec![Action::Send(open.encode().to_vec())])
+    }
+
+    /// The peer connected and sent `open`. Answers ACK, or NAK and close.
+    pub fn server(cfg: SessionConfig, open: &ControlRecord, now: Instant) -> (Self, Vec<Action>) {
+        let mut s = Session::new(cfg, State::ServerAwaitLinkCtl, now);
+        let ok = open.kind() == Some(Kind::Open)
+            && open.sender() == s.cfg.remote_node
+            && open.receiver() == s.cfg.local_node;
+        if !ok {
+            s.state = State::Closed;
+            return (s, nak(open, control::reason::NO_SUCH_LINK));
+        }
+        (s, vec![Action::Send(reply(open, Kind::Ack, 0).to_vec())])
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.state == State::Connected
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state == State::Closed
+    }
+
+    /// When [`Session::on_timer`] must be called next.
+    pub fn deadline(&self) -> Option<Instant> {
+        match (self.state, self.cfg.idle_null) {
+            (State::Connected, Some(d)) => Some(self.last_send + d),
+            (State::Connected | State::Closed, None) => None,
+            _ => match (self.deadline, self.null_due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
+    pub fn on_timer(&mut self, now: Instant) -> Vec<Action> {
+        match self.state {
+            State::Closed => vec![],
+            State::Connected => match self.cfg.idle_null {
+                Some(d) if now >= self.last_send + d => {
+                    vec![self.send_buffer(Vec::new(), false, now)]
+                }
+                _ => vec![],
+            },
+            s => match self.deadline {
+                Some(dl) if now >= dl => self.close(CloseReason::Timeout(s.waiting_for())),
+                _ => match self.null_due {
+                    Some(due) if now >= due => {
+                        self.null_due = None;
+                        self.send_signon_null(now)
+                    }
+                    _ => vec![],
+                },
+            },
+        }
+    }
+
+    /// Send a nodal message record. Only while connected; NJE does not
+    /// queue NMRs, so the caller drops it otherwise.
+    pub fn send_nmr(&mut self, n: &Nmr, now: Instant) -> Option<Vec<Action>> {
+        if self.state != State::Connected {
+            return None;
+        }
+        Some(vec![self.send_buffer(vec![n.to_record()], false, now)])
+    }
+
+    /// Orderly local stop: signoff if connected, then close.
+    /// Send records in one buffer (the caller keeps them within the
+    /// buffer size). None if not signed on.
+    pub fn send_records(&mut self, records: Vec<NjeRecord>, now: Instant) -> Option<Vec<Action>> {
+        self.is_connected()
+            .then(|| vec![self.send_buffer(records, false, now)])
+    }
+
+    /// Offer an object (records from job header to job trailer, without
+    /// EOF) on `stream_rcb`: sends the request (90); on A0 the records
+    /// follow, then EOF, and C0 completes it ([`Event::StreamComplete`]).
+    /// None if not signed on or an object is already being sent.
+    pub fn offer_file(
+        &mut self,
+        stream_rcb: u8,
+        records: Vec<NjeRecord>,
+        now: Instant,
+    ) -> Option<Vec<Action>> {
+        if !self.is_connected() || self.outbound.is_some() {
+            return None;
+        }
+        self.outbound = Some(OutboundStream {
+            stream_rcb,
+            phase: OutPhase::Offered,
+            records,
+        });
+        Some(vec![self.send_buffer(
+            vec![NjeRecord::control(rcb::REQUEST_INIT, stream_rcb)],
+            false,
+            now,
+        )])
+    }
+
+    /// True while an offered object is not yet completed or refused.
+    pub fn is_sending(&self) -> bool {
+        self.outbound.is_some()
+    }
+
+    /// Send the granted object: records packed into buffers of at most the
+    /// agreed size (one stream per buffer `[Z p.151]`), then EOF.
+    fn send_object(&mut self, now: Instant) -> Vec<Action> {
+        let Some(ob) = self.outbound.as_mut() else {
+            return Vec::new();
+        };
+        let mut records = std::mem::take(&mut ob.records);
+        records.push(njord_proto::sendfile::eof_for(ob.stream_rcb));
+        ob.phase = OutPhase::Sent;
+        let limit = self.agreed_buffer as usize;
+        let mut out = Vec::new();
+        let mut cur: Vec<NjeRecord> = Vec::new();
+        // DLE STX BCB FCS(2) … EOB: 6 bytes around the records.
+        let mut size = 6;
+        for r in records {
+            let n = r.encoded_len();
+            if !cur.is_empty() && size + n > limit {
+                out.push(self.send_buffer(std::mem::take(&mut cur), false, now));
+                size = 6;
+            }
+            size += n;
+            cur.push(r);
+        }
+        if !cur.is_empty() {
+            out.push(self.send_buffer(cur, false, now));
+        }
+        out
+    }
+
+    /// The object from `FileReceived` is stored (`ok`): acknowledge it
+    /// with C0. If it could not be stored, end the session without C0, so
+    /// the sender keeps the file and sends it again later.
+    pub fn file_stored(&mut self, stream_rcb: u8, ok: bool, now: Instant) -> Vec<Action> {
+        if !self.storing.remove(&stream_rcb) || !self.is_connected() {
+            return Vec::new();
+        }
+        if !ok {
+            return self.close(CloseReason::Protocol(
+                "received file could not be stored, not acknowledged".into(),
+            ));
+        }
+        vec![self.send_buffer(
+            vec![NjeRecord::control(rcb::COMPLETE, stream_rcb)],
+            false,
+            now,
+        )]
+    }
+
+    pub fn stop(&mut self, now: Instant) -> Vec<Action> {
+        let mut out = Vec::new();
+        if self.state == State::Connected {
+            out.push(self.send_buffer(vec![nccr::signoff()], false, now));
+        }
+        out.extend(self.close(CloseReason::LocalStop));
+        out
+    }
+
+    pub fn on_data(&mut self, data: &[u8], now: Instant) -> Vec<Action> {
+        if self.state == State::Closed {
+            return vec![];
+        }
+        self.decoder.feed(data);
+        let mut out = Vec::new();
+        if self.state == State::AwaitAck {
+            let Some(raw) = self.decoder.take_raw(control::LEN) else {
+                return out;
+            };
+            out.extend(self.on_control(&raw, now));
+        }
+        while self.state != State::Closed {
+            let block = match self.decoder.next_block() {
+                Ok(Some(b)) => b,
+                Ok(None) => break,
+                Err(e) => {
+                    out.extend(self.close(CloseReason::Protocol(format!("framing: {e}"))));
+                    break;
+                }
+            };
+            for rec in block.records {
+                if self.state == State::Closed {
+                    break;
+                }
+                match Payload::decode(&rec.data) {
+                    Ok(p) => out.extend(self.on_payload(p, now)),
+                    Err(e) => out.extend(self.close(CloseReason::Protocol(format!("buffer: {e}")))),
+                }
+            }
+        }
+        out
+    }
+
+    fn on_control(&mut self, raw: &[u8], now: Instant) -> Vec<Action> {
+        let rec = match ControlRecord::decode(raw) {
+            Ok(r) => r,
+            Err(e) => return self.close(CloseReason::Protocol(format!("control record: {e}"))),
+        };
+        match rec.kind() {
+            Some(Kind::Ack) => {
+                let mut out = Vec::new();
+                if rec.sender() != self.cfg.remote_node {
+                    out.push(Action::Event(Event::Note(format!(
+                        "ACK names sender {:?}, expected {:?}",
+                        rec.sender(),
+                        self.cfg.remote_node
+                    ))));
+                }
+                match self.cfg.hello {
+                    Hello::SohEnq => {
+                        out.push(self.send_link(LinkControl::SohEnq, now));
+                        self.state = State::ClientAwaitAck0;
+                    }
+                    Hello::SynNak => {
+                        out.push(self.send_link(LinkControl::SynNak, now));
+                        self.state = State::ClientAwaitSohEnq;
+                    }
+                }
+                out
+            }
+            Some(Kind::Nak | Kind::NakSsl) => self.close(CloseReason::PeerNak(rec.reason)),
+            other => self.close(CloseReason::Protocol(format!(
+                "expected ACK, got {other:?}"
+            ))),
+        }
+    }
+
+    fn on_payload(&mut self, p: Payload, now: Instant) -> Vec<Action> {
+        use LinkControl::*;
+        match (self.state, p) {
+            (State::ClientAwaitAck0, Payload::Link(DleAck0)) => self.become_primary(now),
+            (State::ClientAwaitSohEnq, Payload::Link(SohEnq)) => {
+                let a = self.send_link(DleAck0, now);
+                self.state = State::AwaitInitial;
+                self.deadline = Some(now + self.cfg.handshake_timeout);
+                vec![a]
+            }
+            (State::ClientAwaitAck0, Payload::Link(SohEnq)) => {
+                // Server wants to be primary. The spec text allows it, its
+                // sequence chart does not; RSCS and JES never do it.
+                let mut out = vec![Action::Event(Event::Note(
+                    "server answered SOH ENQ with SOH ENQ; becoming secondary".into(),
+                ))];
+                out.push(self.send_link(DleAck0, now));
+                self.state = State::AwaitInitial;
+                self.deadline = Some(now + self.cfg.handshake_timeout);
+                out
+            }
+            (State::ServerAwaitLinkCtl, Payload::Link(SohEnq)) => {
+                let a = self.send_link(DleAck0, now);
+                self.state = State::AwaitInitial;
+                self.deadline = Some(now + self.cfg.handshake_timeout);
+                vec![a]
+            }
+            (State::ServerAwaitLinkCtl, Payload::Link(SynNak)) => {
+                let a = self.send_link(SohEnq, now);
+                self.state = State::ServerAwaitAck0;
+                self.deadline = Some(now + self.cfg.handshake_timeout);
+                vec![a]
+            }
+            (State::ServerAwaitAck0, Payload::Link(DleAck0)) => self.become_primary(now),
+            // BSC line discipline, seen from Hercules' TCPNJE device: the
+            // secondary acknowledges our initial signon with DLE ACK0 and
+            // only sends its response signon after we turned the line
+            // around. Answer each DLE ACK0 with one null buffer (bypass
+            // BCB, as Hercules inserts them); null buffers we receive
+            // during signon are ignored. Bounded by the handshake timeout.
+            (State::AwaitResponse, Payload::Link(DleAck0)) => {
+                // Paced: a partner that answers every null buffer with DLE
+                // ACK0 must not get a ping-pong at network speed (seen
+                // against DRNMIG3T, 2026-11-20 09:51).
+                if self.null_due.is_some() {
+                    return vec![]; // one is already owed
+                }
+                if now >= self.last_send + NULL_GAP {
+                    self.send_signon_null(now)
+                } else {
+                    self.null_due = Some(self.last_send + NULL_GAP);
+                    vec![]
+                }
+            }
+            (State::AwaitInitial, Payload::Link(DleAck0)) => vec![],
+            (State::AwaitInitial | State::AwaitResponse, Payload::Buffer(b)) if b.is_null() => {
+                vec![]
+            }
+            (State::AwaitInitial, Payload::Buffer(b)) => {
+                self.on_signon_buffer(b, SignonKind::Initial, now)
+            }
+            (State::AwaitResponse, Payload::Buffer(b)) => {
+                self.on_signon_buffer(b, SignonKind::Response, now)
+            }
+            // Connected: DLE ACK0 and null buffers are acknowledgements or
+            // idle traffic. Never answer them, or two sides ping-pong.
+            (State::Connected, Payload::Link(_)) => vec![],
+            (State::Connected, Payload::Buffer(b)) => self.on_buffer(b, now),
+            (s, p) => self.close(CloseReason::Protocol(format!(
+                "unexpected {} while waiting for {}",
+                describe(&p),
+                s.waiting_for()
+            ))),
+        }
+    }
+
+    fn become_primary(&mut self, now: Instant) -> Vec<Action> {
+        let i = Signon::new(
+            SignonKind::Initial,
+            &self.cfg.local_node,
+            self.cfg.buffer_size,
+            self.cfg.features,
+        )
+        .expect("node name validated");
+        self.state = State::AwaitResponse;
+        self.deadline = Some(now + self.cfg.handshake_timeout);
+        vec![self.send_buffer(vec![i.to_record()], true, now)]
+    }
+
+    fn on_signon_buffer(&mut self, b: NjeBuffer, expect: SignonKind, now: Instant) -> Vec<Action> {
+        let Some(rec) = b.records.first().filter(|_| b.records.len() == 1) else {
+            return self.close(CloseReason::Protocol(
+                "signon buffer must hold one record".into(),
+            ));
+        };
+        let s = match Signon::from_record(rec) {
+            Ok(s) if s.kind == expect => s,
+            Ok(s) => {
+                return self.close(CloseReason::Protocol(format!(
+                    "expected {expect:?} signon, got {:?}",
+                    s.kind
+                )));
+            }
+            Err(e) => return self.close(CloseReason::Protocol(format!("signon: {e}"))),
+        };
+        self.in_seq = b.sequence();
+        if s.node_name() != self.cfg.remote_node {
+            return self.close(CloseReason::Protocol(format!(
+                "signon from node {:?}, expected {:?}",
+                s.node_name(),
+                self.cfg.remote_node
+            )));
+        }
+        let mut out = Vec::new();
+        let (primary, mine) = match expect {
+            SignonKind::Initial => {
+                let mut j = Signon::new(
+                    SignonKind::Response,
+                    &self.cfg.local_node,
+                    self.cfg.buffer_size,
+                    self.cfg.features & s.features[0],
+                )
+                .expect("node name validated");
+                j.event = 0xFFFF_FFFF; // predefined connection, as RSCS sends it
+                out.push(self.send_buffer(vec![j.to_record()], true, now));
+                (false, j)
+            }
+            SignonKind::Response => (
+                true,
+                Signon::new(
+                    SignonKind::Initial,
+                    &self.cfg.local_node,
+                    self.cfg.buffer_size,
+                    self.cfg.features,
+                )
+                .expect("node name validated"),
+            ),
+        };
+        let (init, resp) = if primary { (&mine, &s) } else { (&s, &mine) };
+        self.agreed_buffer = nccr::agreed_buffer_size(init, resp);
+        self.state = State::Connected;
+        self.deadline = None;
+        out.push(Action::Event(Event::Up {
+            primary,
+            buffer_size: nccr::agreed_buffer_size(init, resp),
+            features: nccr::agreed_features(init, resp),
+            peer_node: s.node_name(),
+        }));
+        out
+    }
+
+    fn on_buffer(&mut self, b: NjeBuffer, now: Instant) -> Vec<Action> {
+        let mut out = Vec::new();
+        if let Some(seq) = b.sequence() {
+            if let Some(last) = self.in_seq {
+                if seq != (last + 1) & 0x0F {
+                    out.push(Action::Event(Event::Note(format!(
+                        "BCB sequence {seq} after {last}"
+                    ))));
+                }
+            }
+            self.in_seq = Some(seq);
+        }
+        self.peer_fcs = b.fcs;
+        if let Some(ob) = &self.outbound {
+            if ob.phase == OutPhase::Held && fcs_allows(self.peer_fcs, ob.stream_rcb) {
+                out.extend(self.send_object(now));
+            }
+        }
+        for r in b.records {
+            match r.record_type() {
+                Some(RecordType::Nccr(nccr_srcb::SIGNOFF)) => {
+                    out.extend(self.close(CloseReason::PeerSignoff));
+                    return out;
+                }
+                Some(RecordType::Nmr) => match Nmr::from_record(&r) {
+                    Ok(n) => out.push(Action::Event(Event::Nmr(n))),
+                    Err(e) => out.push(Action::Event(Event::Note(format!("bad NMR ignored: {e}")))),
+                },
+                Some(RecordType::RequestInit { stream_rcb }) => {
+                    let busy = self.inbound.contains_key(&stream_rcb)
+                        || self.storing.contains(&stream_rcb);
+                    if !self.cfg.accept_files || busy {
+                        // Spec: an offer for an active stream gets B0, the
+                        // connection stays `[Z p.152]`.
+                        out.push(Action::Event(Event::Note(format!(
+                            "peer offers stream X'{stream_rcb:02X}', refused ({})",
+                            if busy { "stream busy" } else { "no spool" }
+                        ))));
+                        out.push(self.send_buffer(
+                            vec![NjeRecord::compressed(
+                                rcb::CANCEL,
+                                stream_rcb,
+                                &REFUSE_REASON,
+                            )],
+                            false,
+                            now,
+                        ));
+                        continue;
+                    }
+                    // Accept: A0 is byte-verified against RSCS.
+                    self.inbound.insert(stream_rcb, InboundStream::default());
+                    out.push(Action::Event(Event::Note(format!(
+                        "peer offers stream X'{stream_rcb:02X}', granting"
+                    ))));
+                    out.push(self.send_buffer(
+                        vec![NjeRecord::control(rcb::PERMISSION, stream_rcb)],
+                        false,
+                        now,
+                    ));
+                }
+                Some(RecordType::Permission { stream_rcb }) => {
+                    out.push(Action::Event(Event::StreamGranted(stream_rcb)));
+                    let offered = self.outbound.as_ref().is_some_and(|o| {
+                        o.stream_rcb == stream_rcb && o.phase == OutPhase::Offered
+                    });
+                    if offered {
+                        if fcs_allows(self.peer_fcs, stream_rcb) {
+                            out.extend(self.send_object(now));
+                        } else if let Some(o) = self.outbound.as_mut() {
+                            o.phase = OutPhase::Held;
+                        }
+                    }
+                }
+                Some(RecordType::Complete { stream_rcb }) => {
+                    if self
+                        .outbound
+                        .as_ref()
+                        .is_some_and(|o| o.stream_rcb == stream_rcb && o.phase == OutPhase::Sent)
+                    {
+                        self.outbound = None;
+                    }
+                    out.push(Action::Event(Event::StreamComplete(stream_rcb)))
+                }
+                Some(RecordType::Cancel { stream_rcb }) => {
+                    if self
+                        .outbound
+                        .as_ref()
+                        .is_some_and(|o| o.stream_rcb == stream_rcb)
+                    {
+                        self.outbound = None;
+                    }
+                    out.push(Action::Event(Event::StreamRefused {
+                        stream_rcb,
+                        reason: r.data().unwrap_or_default(),
+                    }))
+                }
+                Some(RecordType::Sysout(_) | RecordType::Sysin(_)) => {
+                    let stream_rcb = r.rcb;
+                    let eof = r.body == [0];
+                    match self.inbound.get_mut(&stream_rcb) {
+                        None => out.push(Action::Event(Event::Note(format!(
+                            "record for stream X'{stream_rcb:02X}' that was not started, ignored"
+                        )))),
+                        Some(st) if !eof => st.records.push(r),
+                        Some(_) => {
+                            let st = self.inbound.remove(&stream_rcb).unwrap();
+                            self.storing.insert(stream_rcb);
+                            out.push(Action::Event(Event::FileReceived {
+                                stream_rcb,
+                                records: st.records,
+                            }));
+                        }
+                    }
+                }
+                other => out.push(Action::Event(Event::Note(format!(
+                    "ignored record RCB X'{:02X}' SRCB X'{:02X}' ({other:?})",
+                    r.rcb, r.srcb
+                )))),
+            }
+        }
+        out
+    }
+
+    /// One paced null buffer while waiting for the response signon; give
+    /// up after `MAX_SIGNON_NULLS`.
+    fn send_signon_null(&mut self, now: Instant) -> Vec<Action> {
+        self.signon_nulls += 1;
+        if self.signon_nulls > MAX_SIGNON_NULLS {
+            return self.close(CloseReason::Protocol(
+                "partner keeps answering DLE ACK0 without a response signon".into(),
+            ));
+        }
+        vec![self.send_raw_buffer(NjeBuffer::null_ignore_seq(), now)]
+    }
+
+    /// Send a prepared buffer as is (its BCB does not use our count).
+    fn send_raw_buffer(&mut self, buf: NjeBuffer, now: Instant) -> Action {
+        self.last_send = now;
+        Action::Send(Block::single(buf.encode()).encode())
+    }
+
+    fn send_link(&mut self, l: LinkControl, now: Instant) -> Action {
+        self.last_send = now;
+        Action::Send(Block::single(l.bytes().to_vec()).encode())
+    }
+
+    /// Wrap records in a buffer with the next BCB. Signon buffers start
+    /// the count: they carry sequence 0.
+    fn send_buffer(&mut self, records: Vec<NjeRecord>, signon: bool, now: Instant) -> Action {
+        if signon {
+            self.out_seq = 0;
+        }
+        let buf = NjeBuffer::new(
+            NjeBuffer::bcb_normal(self.out_seq),
+            FCS_ALL_ENABLED,
+            records,
+        );
+        self.out_seq = (self.out_seq + 1) & 0x0F;
+        self.last_send = now;
+        Action::Send(Block::single(buf.encode()).encode())
+    }
+
+    fn close(&mut self, reason: CloseReason) -> Vec<Action> {
+        self.state = State::Closed;
+        self.deadline = None;
+        vec![Action::Close(reason)]
+    }
+}
+
+/// The reply to an OPEN: the opener's fields mirrored, so the receiver sees
+/// its own view of names and addresses (Ferrite does this, RSCS accepts it).
+pub fn reply(open: &ControlRecord, kind: Kind, reason: u8) -> [u8; control::LEN] {
+    let mut r = ControlRecord::new(
+        kind,
+        "",
+        Ipv4Addr::UNSPECIFIED,
+        "",
+        Ipv4Addr::UNSPECIFIED,
+        reason,
+    )
+    .expect("fixed kind");
+    r.rhost = open.ohost;
+    r.rip = open.oip;
+    r.ohost = open.rhost;
+    r.oip = open.rip;
+    r.encode()
+}
+
+/// NAK the peer's OPEN and close.
+pub fn nak(open: &ControlRecord, reason: u8) -> Vec<Action> {
+    vec![
+        Action::Send(reply(open, Kind::Nak, reason).to_vec()),
+        Action::Close(CloseReason::SentNak(reason)),
+    ]
+}
+
+fn describe(p: &Payload) -> String {
+    match p {
+        Payload::Link(l) => format!("{l:?}"),
+        Payload::Buffer(b) => match b.records.first() {
+            Some(r) => format!("buffer with RCB X'{:02X}' SRCB X'{:02X}'", r.rcb, r.srcb),
+            None => "null buffer".into(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(local: &str, remote: &str) -> SessionConfig {
+        SessionConfig {
+            local_node: local.into(),
+            remote_node: remote.into(),
+            buffer_size: 1012,
+            features: 0x10,
+            handshake_timeout: Duration::from_secs(60),
+            idle_null: None,
+            hello: Hello::SohEnq,
+            accept_files: true,
+        }
+    }
+
+    fn sends(actions: &[Action]) -> Vec<u8> {
+        actions
+            .iter()
+            .filter_map(|a| {
+                if let Action::Send(b) = a {
+                    Some(b.clone())
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn has_up(actions: &[Action]) -> bool {
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Event(Event::Up { .. })))
+    }
+
+    /// Pump bytes between a client and a server session until quiet.
+    fn pump(c: &mut Session, s: &mut Session, mut to_s: Vec<u8>, now: Instant) -> (bool, bool) {
+        let (mut c_up, mut s_up) = (false, false);
+        let mut to_c = Vec::new();
+        let mut first = true;
+        for _ in 0..20 {
+            if !to_s.is_empty() {
+                if first {
+                    // The server session starts after the listener read OPEN.
+                    first = false;
+                    let open = ControlRecord::decode(&to_s[..33]).unwrap();
+                    let (ns, a) = Session::server(s.cfg.clone(), &open, now);
+                    *s = ns;
+                    s_up |= has_up(&a);
+                    to_c.extend(sends(&a));
+                    let rest = to_s.split_off(33);
+                    to_s = rest;
+                }
+                let a = s.on_data(&std::mem::take(&mut to_s), now);
+                s_up |= has_up(&a);
+                to_c.extend(sends(&a));
+            }
+            if !to_c.is_empty() {
+                let a = c.on_data(&std::mem::take(&mut to_c), now);
+                c_up |= has_up(&a);
+                to_s.extend(sends(&a));
+            }
+        }
+        (c_up, s_up)
+    }
+
+    fn events(actions: &[Action]) -> Vec<Event> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Event(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sample_file(lines: usize) -> Vec<NjeRecord> {
+        let e = njord_proto::ebcdic::encode;
+        njord_proto::sendfile::SendFile {
+            job_id: 7,
+            from_node: "DRNMIG9A".into(),
+            from_user: "ALICE".into(),
+            to_node: "DRNMIG9B".into(),
+            to_user: "BOB".into(),
+            file_name: "HELLO".into(),
+            file_type: "TEXT".into(),
+            file_mode: "A".into(),
+            mode_number: "1".into(),
+            sent: "20261121120000".into(),
+            sent_stck: 0,
+            changed: "20261121120000".into(),
+            records: (0..lines)
+                .map(|i| e(&format!("line {i} {}", "x".repeat(i % 70))))
+                .collect(),
+            style: Default::default(),
+        }
+        .records()
+    }
+
+    /// Client sends a multi-buffer file to the server: 90, A0, records in
+    /// buffers within the agreed size, EOF, C0 once stored.
+    #[test]
+    fn outbound_file() {
+        let now = Instant::now();
+        let (mut c, a) = Session::client(
+            cfg("DRNMIG9A", "DRNMIG9B"),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            now,
+        );
+        let mut s = Session::new(cfg("DRNMIG9B", "DRNMIG9A"), State::Closed, now);
+        assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
+        let recs = sample_file(200);
+        let offer = c.offer_file(0x99, recs.clone(), now).unwrap();
+        assert!(
+            c.offer_file(0x99, recs.clone(), now).is_none(),
+            "one at a time"
+        );
+        let grant = s.on_data(&sends(&offer), now);
+        let data = c.on_data(&sends(&grant), now);
+        assert!(events(&data).contains(&Event::StreamGranted(0x99)));
+        // Every buffer within 1012 bytes.
+        let mut dec = Decoder::new();
+        dec.feed(&sends(&data));
+        let mut nbuf = 0;
+        while let Some(b) = dec.next_block().unwrap() {
+            for r in &b.records {
+                assert!(r.data.len() <= 1012, "buffer of {}", r.data.len());
+                nbuf += 1;
+            }
+        }
+        assert!(nbuf > 3, "{nbuf} buffers");
+        let got = s.on_data(&sends(&data), now);
+        let Some(Event::FileReceived { records, .. }) = events(&got).into_iter().next() else {
+            panic!("no file: {got:?}");
+        };
+        assert_eq!(records, recs);
+        assert!(c.is_sending());
+        let c0 = s.file_stored(0x99, true, now);
+        let done = c.on_data(&sends(&c0), now);
+        assert_eq!(events(&done), vec![Event::StreamComplete(0x99)]);
+        assert!(!c.is_sending());
+    }
+
+    /// B0 instead of A0 ends the offer; the caller keeps the file.
+    #[test]
+    fn outbound_file_refused() {
+        let now = Instant::now();
+        let (mut c, a) = Session::client(
+            cfg("DRNMIG9A", "DRNMIG9B"),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            now,
+        );
+        let mut nofiles = cfg("DRNMIG9B", "DRNMIG9A");
+        nofiles.accept_files = false;
+        let mut s = Session::new(nofiles, State::Closed, now);
+        assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
+        let offer = c.offer_file(0x99, sample_file(3), now).unwrap();
+        let b0 = s.on_data(&sends(&offer), now);
+        let ev = events(&c.on_data(&sends(&b0), now));
+        assert_eq!(
+            ev,
+            vec![Event::StreamRefused {
+                stream_rcb: 0x99,
+                reason: REFUSE_REASON.to_vec()
+            }]
+        );
+        assert!(!c.is_sending());
+    }
+
+    /// A0 while the partner's FCS holds the stream: wait for an FCS that
+    /// releases it.
+    #[test]
+    fn outbound_file_waits_for_fcs() {
+        let now = Instant::now();
+        let (mut c, a) = Session::client(
+            cfg("DRNMIG9A", "DRNMIG9B"),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            now,
+        );
+        let mut s = Session::new(cfg("DRNMIG9B", "DRNMIG9A"), State::Closed, now);
+        assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
+        c.offer_file(0x99, sample_file(3), now).unwrap();
+        let held = NjeBuffer::new(
+            0x8F,
+            [0x8F, 0xCE],
+            vec![NjeRecord::control(rcb::PERMISSION, 0x99)],
+        );
+        let a = c.on_data(&Block::single(held.encode()).encode(), now);
+        assert_eq!(sends(&a), Vec::<u8>::new(), "nothing sent while held");
+        let free = NjeBuffer::new(0x80, FCS_ALL_ENABLED, Vec::new());
+        let a = c.on_data(&Block::single(free.encode()).encode(), now);
+        assert!(!sends(&a).is_empty(), "sent once released");
+    }
+
+    #[test]
+    fn client_server_signon() {
+        let now = Instant::now();
+        let (mut c, a) = Session::client(
+            cfg("DRNMIG9A", "DRNMIG9B"),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            now,
+        );
+        let mut s = Session::new(cfg("DRNMIG9B", "DRNMIG9A"), State::Closed, now);
+        let (c_up, s_up) = pump(&mut c, &mut s, sends(&a), now);
+        assert!(c_up && s_up);
+        assert!(c.is_connected() && s.is_connected());
+
+        // Signoff from the client closes the server with PeerSignoff.
+        let a = c.stop(now);
+        assert!(matches!(
+            a.last(),
+            Some(Action::Close(CloseReason::LocalStop))
+        ));
+        let b = s.on_data(&sends(&a), now);
+        assert_eq!(b, vec![Action::Close(CloseReason::PeerSignoff)]);
+    }
+
+    #[test]
+    fn server_answers_syn_nak() {
+        let now = Instant::now();
+        let open = ControlRecord::new(
+            Kind::Open,
+            "DEARN",
+            Ipv4Addr::LOCALHOST,
+            "DRNMIG9A",
+            Ipv4Addr::LOCALHOST,
+            0,
+        )
+        .unwrap();
+        let (mut s, a) = Session::server(cfg("DRNMIG9A", "DEARN"), &open, now);
+        assert_eq!(
+            ControlRecord::decode(&sends(&a)).unwrap().kind(),
+            Some(Kind::Ack)
+        );
+        let a = s.on_data(&Block::single(vec![0x32, 0x3D]).encode(), now);
+        assert_eq!(sends(&a), Block::single(vec![0x01, 0x2D]).encode());
+        let a = s.on_data(&Block::single(vec![0x10, 0x70]).encode(), now);
+        // Initial signon follows.
+        let blk = Block::decode(&sends(&a)).unwrap();
+        let NjeBuffer { records, .. } = NjeBuffer::decode(&blk.records[0].data).unwrap();
+        assert_eq!(
+            Signon::from_record(&records[0]).unwrap().kind,
+            SignonKind::Initial
+        );
+    }
+
+    /// Hercules' TCPNJE (NJE38 as secondary) acknowledges the initial
+    /// signon with DLE ACK0 before sending J. Seen live on DRNMIG3A.
+    #[test]
+    fn hercules_acks_initial_signon() {
+        let now = Instant::now();
+        let (mut c, _) = Session::client(
+            cfg("DRNMIG9A", "DRNMIG3A"),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            now,
+        );
+        let ack = ControlRecord::new(
+            Kind::Ack,
+            "DRNMIG3A",
+            Ipv4Addr::LOCALHOST,
+            "DRNMIG9A",
+            Ipv4Addr::LOCALHOST,
+            0,
+        )
+        .unwrap();
+        c.on_data(&ack.encode(), now);
+        let ack0 = Block::single(vec![0x10, 0x70]).encode();
+        let a = c.on_data(&ack0, now); // answers SOH ENQ: we are primary, I sent
+        assert_eq!(a.len(), 1);
+        // BSC ack of our I, right away: owed, paced by NULL_GAP.
+        assert!(sends(&c.on_data(&ack0, now)).is_empty());
+        assert_eq!(c.deadline(), Some(now + NULL_GAP));
+        let a = c.on_timer(now + NULL_GAP);
+        assert_eq!(
+            sends(&a),
+            Block::single(vec![0x10, 0x02, 0x90, 0x8F, 0xCF, 0x00]).encode()
+        );
+        let null = Block::single(vec![0x10, 0x02, 0x90, 0x8F, 0xCF, 0x00]).encode();
+        assert!(c.on_data(&null, now).is_empty());
+        let j = Signon::new(SignonKind::Response, "DRNMIG3A", 1012, 0x10).unwrap();
+        let jbuf =
+            Block::single(NjeBuffer::new(0x80, FCS_ALL_ENABLED, vec![j.to_record()]).encode())
+                .encode();
+        assert!(has_up(&c.on_data(&jbuf, now)));
+        // Connected: DLE ACK0 and null buffers get no answer.
+        assert!(c.on_data(&ack0, now).is_empty());
+        assert!(c.on_data(&null, now).is_empty());
+    }
+
+    /// A partner answering every null buffer with DLE ACK0 gets at most
+    /// one null buffer per second and is given up after 30.
+    #[test]
+    fn no_ping_pong_during_signon() {
+        let t0 = Instant::now();
+        let (mut c, _) = Session::client(
+            cfg("DRNMIG9B", "DRNMIG3T"),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            t0,
+        );
+        let ack = ControlRecord::new(
+            Kind::Ack,
+            "DRNMIG3T",
+            Ipv4Addr::LOCALHOST,
+            "DRNMIG9B",
+            Ipv4Addr::LOCALHOST,
+            0,
+        )
+        .unwrap();
+        c.on_data(&ack.encode(), t0);
+        let ack0 = Block::single(vec![0x10, 0x70]).encode();
+        c.on_data(&ack0, t0); // I sent
+        let null_len = Block::single(vec![0x10, 0x02, 0x90, 0x8F, 0xCF, 0x00])
+            .encode()
+            .len();
+        let mut nulls = 0;
+        let mut now = t0;
+        // The partner answers instantly, 2 ms per round trip, for 100 s.
+        for _ in 0..50_000 {
+            now += Duration::from_millis(2);
+            if let Some(d) = c.deadline().filter(|d| *d <= now) {
+                nulls += sends(&c.on_timer(d)).len() / null_len;
+            }
+            let a = c.on_data(&ack0, now);
+            nulls += sends(&a).len() / null_len;
+            if c.is_closed() {
+                break;
+            }
+        }
+        assert!(c.is_closed(), "gives up");
+        assert!(
+            nulls <= MAX_SIGNON_NULLS as usize,
+            "sent {nulls} null buffers"
+        );
+        assert!(
+            now - t0 >= Duration::from_secs(MAX_SIGNON_NULLS as u64 - 2),
+            "paced at ~1/s"
+        );
+    }
+
+    #[test]
+    fn client_syn_nak_becomes_secondary() {
+        let now = Instant::now();
+        let mut c1 = cfg("DRNMIG9B", "DRNMIG3T");
+        c1.hello = Hello::SynNak;
+        let (mut c, _) = Session::client(c1, Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, now);
+        let ack = ControlRecord::new(
+            Kind::Ack,
+            "DRNMIG3T",
+            Ipv4Addr::LOCALHOST,
+            "DRNMIG9B",
+            Ipv4Addr::LOCALHOST,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            sends(&c.on_data(&ack.encode(), now)),
+            Block::single(vec![0x32, 0x3D]).encode()
+        );
+        assert_eq!(
+            sends(&c.on_data(&Block::single(vec![0x01, 0x2D]).encode(), now)),
+            Block::single(vec![0x10, 0x70]).encode()
+        );
+        let i = Signon::new(SignonKind::Initial, "DRNMIG3T", 1012, 0x10).unwrap();
+        let ibuf =
+            Block::single(NjeBuffer::new(0x80, FCS_ALL_ENABLED, vec![i.to_record()]).encode())
+                .encode();
+        let a = c.on_data(&ibuf, now);
+        assert!(has_up(&a));
+        let blk = Block::decode(&sends(&a)).unwrap();
+        let b = NjeBuffer::decode(&blk.records[0].data).unwrap();
+        assert_eq!(
+            Signon::from_record(&b.records[0]).unwrap().kind,
+            SignonKind::Response
+        );
+    }
+
+    #[test]
+    fn wrong_names_get_nak() {
+        let now = Instant::now();
+        let open = ControlRecord::new(
+            Kind::Open,
+            "OTHER",
+            Ipv4Addr::LOCALHOST,
+            "DRNMIG9A",
+            Ipv4Addr::LOCALHOST,
+            0,
+        )
+        .unwrap();
+        let (s, a) = Session::server(cfg("DRNMIG9A", "DEARN"), &open, now);
+        assert!(s.is_closed());
+        assert_eq!(ControlRecord::decode(&sends(&a)).unwrap().reason, 1);
+    }
+
+    #[test]
+    fn handshake_timeout() {
+        let now = Instant::now();
+        let (mut c, _) =
+            Session::client(cfg("A", "B"), Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, now);
+        assert!(c.on_timer(now + Duration::from_secs(59)).is_empty());
+        assert_eq!(
+            c.on_timer(now + Duration::from_secs(60)),
+            vec![Action::Close(CloseReason::Timeout("ACK"))]
+        );
+    }
+
+    #[test]
+    fn peer_nak() {
+        let now = Instant::now();
+        let (mut c, _) =
+            Session::client(cfg("A", "B"), Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, now);
+        let n = ControlRecord::new(
+            Kind::Nak,
+            "B",
+            Ipv4Addr::LOCALHOST,
+            "A",
+            Ipv4Addr::LOCALHOST,
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            c.on_data(&n.encode(), now),
+            vec![Action::Close(CloseReason::PeerNak(3))]
+        );
+    }
+
+    #[test]
+    fn inbound_file_and_null_buffers() {
+        let now = Instant::now();
+        let (mut c, a) =
+            Session::client(cfg("A", "B"), Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, now);
+        let mut s = Session::new(cfg("B", "A"), State::Closed, now);
+        pump(&mut c, &mut s, sends(&a), now);
+        let buf = |seq: u8, recs: Vec<NjeRecord>| {
+            Block::single(NjeBuffer::new(0x80 | seq, FCS_ALL_ENABLED, recs).encode()).encode()
+        };
+        // Null buffer: nothing happens.
+        let null = Block::single(vec![0x10, 0x02, 0x81, 0x8F, 0xCF]).encode();
+        assert!(s.on_data(&null, now).is_empty());
+        // Offer, grant, data, EOF, complete.
+        let a = s.on_data(
+            &buf(2, vec![NjeRecord::control(rcb::REQUEST_INIT, 0x99)]),
+            now,
+        );
+        assert!(sends(&a).windows(2).any(|w| w == [0xA0, 0x99]));
+        s.on_data(
+            &buf(3, vec![NjeRecord::compressed(0x99, 0x80, b"\xC8\xC9")]),
+            now,
+        );
+        let a = s.on_data(
+            &buf(
+                4,
+                vec![NjeRecord {
+                    rcb: 0x99,
+                    srcb: 0x80,
+                    body: vec![0],
+                }],
+            ),
+            now,
+        );
+        assert!(a.iter().any(|x| matches!(x, Action::Event(Event::FileReceived { records, .. }) if records.len() == 1)));
+        // No C0 before the file is stored.
+        assert!(!sends(&a).windows(2).any(|w| w == [0xC0, 0x99]));
+        // A second offer on the same stream meanwhile: B0 X'0C08'.
+        let a = s.on_data(
+            &buf(5, vec![NjeRecord::control(rcb::REQUEST_INIT, 0x99)]),
+            now,
+        );
+        assert!(
+            sends(&a)
+                .windows(6)
+                .any(|w| w == [0xB0, 0x99, 0xC2, 0x0C, 0x08, 0x00])
+        );
+        let a = s.file_stored(0x99, true, now);
+        assert!(sends(&a).windows(2).any(|w| w == [0xC0, 0x99]));
+        assert!(s.file_stored(0x99, true, now).is_empty());
+    }
+
+    #[test]
+    fn idle_null_buffer() {
+        let now = Instant::now();
+        let mut c1 = cfg("A", "B");
+        c1.idle_null = Some(Duration::from_secs(30));
+        let (mut c, a) = Session::client(c1, Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, now);
+        let mut s = Session::new(cfg("B", "A"), State::Closed, now);
+        pump(&mut c, &mut s, sends(&a), now);
+        assert_eq!(c.deadline(), Some(now + Duration::from_secs(30)));
+        let a = c.on_timer(now + Duration::from_secs(30));
+        assert_eq!(sends(&a).len(), 8 + 4 + 6 + 4);
+        assert!(s.deadline().is_none());
+    }
+}

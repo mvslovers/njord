@@ -1,0 +1,592 @@
+//! Link supervisor: dials, accepts handed-over connections, drives one
+//! [`Session`] at a time, reconnects with back-off. All I/O lives here.
+
+use crate::config::{Link, Node};
+use crate::session::{self, Action, CloseReason, Event, Session, SessionConfig};
+use crate::status::Registry;
+use crate::trace::Trace;
+use njord_proto::control::{self, ControlRecord};
+use njord_proto::nmr::Nmr;
+use std::hash::BuildHasher;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, sleep_until, timeout};
+use tracing::{debug, info, warn};
+
+/// A connection the listener accepted and whose OPEN names this link.
+pub struct Inbound {
+    pub stream: TcpStream,
+    pub open: ControlRecord,
+    pub peer: SocketAddr,
+}
+
+/// Why a connection ended, for the log and the back-off.
+#[derive(Debug)]
+enum Down {
+    Session(CloseReason),
+    PeerClosed,
+    Io(String),
+    ConnectFailed(String),
+}
+
+impl std::fmt::Display for Down {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Down::Session(r) => write!(f, "{r}"),
+            Down::PeerClosed => write!(f, "peer closed the connection"),
+            Down::Io(e) => write!(f, "I/O error: {e}"),
+            Down::ConnectFailed(e) => write!(f, "connect failed: {e}"),
+        }
+    }
+}
+
+struct Ctx {
+    node: Arc<Node>,
+    link: Link,
+    trace: Option<Trace>,
+    status: Registry,
+    /// NMRs to send on this link (from the router).
+    outbound: mpsc::Receiver<Nmr>,
+    /// A file for this link was queued in the outbox.
+    files: mpsc::Receiver<()>,
+    /// Received NMRs go to the router.
+    to_router: mpsc::Sender<(String, crate::router::FromLink)>,
+}
+
+/// The channels a link task is wired with.
+pub struct Wiring {
+    pub inbound: mpsc::Receiver<Inbound>,
+    pub outbound: mpsc::Receiver<Nmr>,
+    pub files: mpsc::Receiver<()>,
+    pub to_router: mpsc::Sender<(String, crate::router::FromLink)>,
+}
+
+/// How often a connected link looks into the outbox without being told.
+const OUTBOX_POLL: Duration = Duration::from_secs(60);
+/// How long a file the partner refused (B0) waits before the next offer.
+const REFUSED_WAIT: Duration = Duration::from_secs(300);
+
+/// The file a session is sending, and the files refused lately.
+#[derive(Default)]
+struct Sending {
+    current: Option<crate::spool::FileMeta>,
+    refused: std::collections::HashMap<u32, Instant>,
+}
+
+fn random_below(max: Duration) -> Duration {
+    let ms = max.as_millis().max(1) as u64;
+    let r = std::collections::hash_map::RandomState::new().hash_one(std::time::Instant::now());
+    Duration::from_millis(r % ms)
+}
+
+pub async fn run(
+    node: Arc<Node>,
+    link: Link,
+    wiring: Wiring,
+    status: Registry,
+    mut stop: watch::Receiver<bool>,
+) {
+    let Wiring {
+        mut inbound,
+        outbound,
+        files,
+        to_router,
+    } = wiring;
+    let trace = if link.trace {
+        let dir = node.trace_dir.as_ref().expect("checked in config");
+        match Trace::open(dir, &link.name) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!(link = %link.name, "cannot open trace: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut ctx = Ctx {
+        node,
+        link,
+        trace,
+        status,
+        outbound,
+        files,
+        to_router,
+    };
+    let mut sending = Sending::default();
+    let min = Duration::from_secs(ctx.link.retry_min_secs);
+    let max = Duration::from_secs(ctx.link.retry_max_secs);
+    let mut backoff = min;
+    let mut next_dial = Instant::now();
+    info!(link = %ctx.link.name, connect = ?ctx.link.connect, "link started");
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let can_dial = ctx.link.connect.is_some();
+        let outcome = tokio::select! {
+            _ = sleep_until(next_dial), if can_dial => dial(&mut ctx, &mut sending, &mut inbound, &mut stop).await,
+            Some(inb) = inbound.recv() => Some(serve(&mut ctx, &mut sending, inb, &mut inbound, &mut stop).await),
+            // Queued files wait for the next signon.
+            Some(()) = ctx.files.recv() => None,
+            Some(n) = ctx.outbound.recv() => {
+                info!(link = %ctx.link.name, to = %n.to_node(), "link not connected, NMR dropped");
+                None
+            }
+            _ = stop.changed() => None,
+        };
+        let Some((down, was_up)) = outcome else {
+            continue;
+        };
+        if let Some(t) = &mut ctx.trace {
+            t.note(&format!("down: {down}"));
+        }
+        ctx.status.set_down(&ctx.link.name, down.to_string());
+        if was_up {
+            warn!(link = %ctx.link.name, reason = %down, "link down");
+        } else {
+            info!(link = %ctx.link.name, reason = %down, "connection attempt ended");
+        }
+        let delay = match &down {
+            _ if was_up => {
+                backoff = min;
+                min
+            }
+            // Spec: NAK 01/03/04 → retry after a random delay. `[Z p.209]`
+            Down::Session(CloseReason::PeerNak(_)) => min + random_below(min * 2),
+            Down::Session(CloseReason::LocalStop) => continue,
+            _ => {
+                let d = backoff;
+                backoff = (backoff * 2).min(max);
+                d + random_below(d / 4)
+            }
+        };
+        next_dial = Instant::now() + delay;
+        if can_dial {
+            debug!(link = %ctx.link.name, ?delay, "next dial");
+        }
+    }
+    info!(link = %ctx.link.name, "link stopped");
+}
+
+fn session_config(ctx: &Ctx) -> SessionConfig {
+    SessionConfig {
+        local_node: ctx.node.name.clone(),
+        remote_node: ctx.link.name.clone(),
+        buffer_size: ctx.link.buffer,
+        features: ctx.link.features,
+        handshake_timeout: ctx.link.handshake_timeout(),
+        idle_null: ctx.link.idle_null(),
+        hello: ctx.link.hello,
+        accept_files: ctx.node.spool_dir.is_some(),
+    }
+}
+
+fn v4(ip: IpAddr) -> Ipv4Addr {
+    match ip {
+        IpAddr::V4(a) => a,
+        IpAddr::V6(a) => a.to_ipv4_mapped().unwrap_or(Ipv4Addr::UNSPECIFIED),
+    }
+}
+
+fn tune(stream: &TcpStream, link: &Link) {
+    let _ = stream.set_nodelay(true);
+    if let Some(d) = link.keepalive() {
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(d)
+            .with_interval(Duration::from_secs(10));
+        if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&ka) {
+            warn!(link = %link.name, "cannot set keepalive: {e}");
+        }
+    }
+}
+
+/// NAK an inbound connection and drop it.
+async fn refuse(mut inb: Inbound, reason: u8, link: &str) {
+    info!(link, peer = %inb.peer, reason, "refusing inbound connection with NAK");
+    let _ = inb
+        .stream
+        .write_all(&session::reply(&inb.open, control::Kind::Nak, reason))
+        .await;
+    let _ = inb.stream.shutdown().await;
+}
+
+async fn dial(
+    ctx: &mut Ctx,
+    sending: &mut Sending,
+    inbound: &mut mpsc::Receiver<Inbound>,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<(Down, bool)> {
+    let target = ctx.link.connect.clone().expect("dial only with connect");
+    // Resolve at every dial so that a changed DNS entry is picked up.
+    let addr = match tokio::net::lookup_host(target.as_str()).await {
+        Ok(mut addrs) => match addrs.find(|a| a.is_ipv4()) {
+            Some(a) => a,
+            None => {
+                return Some((
+                    Down::ConnectFailed(format!("{target}: no IPv4 address")),
+                    false,
+                ));
+            }
+        },
+        Err(e) => return Some((Down::ConnectFailed(format!("{target}: {e}")), false)),
+    };
+    debug!(link = %ctx.link.name, %target, %addr, "dialing");
+    let connect = timeout(ctx.link.handshake_timeout(), TcpStream::connect(addr));
+    tokio::pin!(connect);
+    let stream = loop {
+        tokio::select! {
+            r = &mut connect => match r {
+                Ok(Ok(s)) => break s,
+                Ok(Err(e)) => return Some((Down::ConnectFailed(e.to_string()), false)),
+                Err(_) => return Some((Down::ConnectFailed("timeout".into()), false)),
+            },
+            Some(inb) = inbound.recv() => refuse(inb, control::reason::ACTIVE_OPEN, &ctx.link.name).await,
+            _ = stop.changed() => return None,
+        }
+    };
+    tune(&stream, &ctx.link);
+    let local = stream
+        .local_addr()
+        .map(|a| v4(a.ip()))
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let (session, actions) = Session::client(
+        session_config(ctx),
+        local,
+        v4(addr.ip()),
+        std::time::Instant::now(),
+    );
+    info!(link = %ctx.link.name, %addr, "connected, sending OPEN");
+    Some(drive(ctx, sending, stream, session, actions, inbound, stop).await)
+}
+
+async fn serve(
+    ctx: &mut Ctx,
+    sending: &mut Sending,
+    inb: Inbound,
+    inbound: &mut mpsc::Receiver<Inbound>,
+    stop: &mut watch::Receiver<bool>,
+) -> (Down, bool) {
+    info!(link = %ctx.link.name, peer = %inb.peer, "inbound OPEN");
+    tune(&inb.stream, &ctx.link);
+    let (session, actions) =
+        Session::server(session_config(ctx), &inb.open, std::time::Instant::now());
+    drive(ctx, sending, inb.stream, session, actions, inbound, stop).await
+}
+
+/// Run one session to its end. Returns the reason and whether signon
+/// had completed.
+async fn drive(
+    ctx: &mut Ctx,
+    sending: &mut Sending,
+    mut stream: TcpStream,
+    mut s: Session,
+    mut actions: Vec<Action>,
+    inbound: &mut mpsc::Receiver<Inbound>,
+    stop: &mut watch::Receiver<bool>,
+) -> (Down, bool) {
+    let mut was_up = false;
+    let mut buf = vec![0u8; 16384];
+    let mut stopping = false;
+    // A file offered in an earlier session is offered again from the start.
+    sending.current = None;
+    let mut poll = tokio::time::interval(OUTBOX_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let mut follow = Vec::new();
+        let mut look = false;
+        for a in actions.drain(..) {
+            match a {
+                Action::Event(Event::StreamComplete(r))
+                    if sending.current.is_some() && !s.is_sending() =>
+                {
+                    handle_event(ctx, Event::StreamComplete(r)).await;
+                    let meta = sending.current.take().expect("checked");
+                    file_sent(ctx, meta).await;
+                    look = true;
+                }
+                Action::Event(Event::StreamRefused { stream_rcb, reason })
+                    if sending.current.is_some() && !s.is_sending() =>
+                {
+                    let meta = sending.current.take().expect("checked");
+                    warn!(
+                        link = %ctx.link.name,
+                        id = meta.id,
+                        reason = format!("{reason:02X?}"),
+                        "file refused by the partner (B0), offered again in {} s",
+                        REFUSED_WAIT.as_secs()
+                    );
+                    let _ = stream_rcb;
+                    sending
+                        .refused
+                        .insert(meta.id, Instant::now() + REFUSED_WAIT);
+                }
+                Action::Event(Event::FileReceived {
+                    stream_rcb,
+                    records,
+                }) => {
+                    let ok = store_file(ctx, stream_rcb, records).await;
+                    follow.extend(s.file_stored(stream_rcb, ok, std::time::Instant::now()));
+                }
+                Action::Send(bytes) => {
+                    if let Some(t) = &mut ctx.trace {
+                        t.data('>', &bytes);
+                    }
+                    if let Err(e) = stream.write_all(&bytes).await {
+                        return (Down::Io(e.to_string()), was_up);
+                    }
+                }
+                Action::Event(e) => {
+                    if matches!(e, Event::Up { .. }) {
+                        was_up = true;
+                        ctx.status.set_up(&ctx.link.name);
+                        look = true;
+                    }
+                    handle_event(ctx, e).await;
+                }
+                Action::Close(r) => {
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    return (Down::Session(r), was_up);
+                }
+            }
+        }
+        if look {
+            follow.extend(offer_next(ctx, sending, &mut s).await);
+        }
+        if !follow.is_empty() {
+            actions = follow;
+            continue;
+        }
+        let deadline = s.deadline().map(Instant::from_std);
+        tokio::select! {
+            r = stream.read(&mut buf) => match r {
+                Ok(0) => return (Down::PeerClosed, was_up),
+                Ok(n) => {
+                    if let Some(t) = &mut ctx.trace {
+                        t.data('<', &buf[..n]);
+                    }
+                    actions = s.on_data(&buf[..n], std::time::Instant::now());
+                }
+                Err(e) => return (Down::Io(e.to_string()), was_up),
+            },
+            _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                actions = s.on_timer(std::time::Instant::now());
+            }
+            Some(()) = ctx.files.recv() => {
+                actions = offer_next(ctx, sending, &mut s).await;
+            }
+            _ = poll.tick() => {
+                actions = offer_next(ctx, sending, &mut s).await;
+            }
+            Some(n) = ctx.outbound.recv() => {
+                match s.send_nmr(&n, std::time::Instant::now()) {
+                    Some(a) => actions = a,
+                    None => info!(link = %ctx.link.name, to = %n.to_node(), "link not signed on, NMR dropped"),
+                }
+            }
+            Some(inb) = inbound.recv() => {
+                if s.is_connected() {
+                    // Spec: link found connected → NAK 02, and our session
+                    // is assumed dead and terminated. `[Z p.209]`
+                    refuse(inb, control::reason::LINK_ACTIVE, &ctx.link.name).await;
+                    let _ = stream.shutdown().await;
+                    return (Down::Session(CloseReason::Protocol("peer reconnected while link was up (NAK 02)".into())), was_up);
+                }
+                refuse(inb, control::reason::ACTIVE_OPEN, &ctx.link.name).await;
+            }
+            _ = stop.changed(), if !stopping => {
+                stopping = true;
+                actions = s.stop(std::time::Instant::now());
+            }
+        }
+    }
+}
+
+async fn handle_event(ctx: &mut Ctx, e: Event) {
+    let link = &ctx.link.name;
+    if let Some(t) = &mut ctx.trace {
+        t.note(&format!("{e:?}"));
+    }
+    match e {
+        Event::Up {
+            primary,
+            buffer_size,
+            features,
+            peer_node,
+        } => info!(
+            link,
+            peer = %peer_node,
+            role = if primary { "primary" } else { "secondary" },
+            buffer_size,
+            features = format!("{:02X}{:02X}{:02X}{:02X}", features[0], features[1], features[2], features[3]),
+            "link up"
+        ),
+        Event::Nmr(n) => {
+            if let Err(e) = ctx
+                .to_router
+                .try_send((link.clone(), crate::router::FromLink::Nmr(n)))
+            {
+                warn!(link, "router busy, NMR dropped: {e}");
+            }
+        }
+        Event::FileReceived { .. } => unreachable!("handled in drive"),
+        Event::StreamGranted(r) => info!(link, "stream X'{r:02X}' granted"),
+        Event::StreamComplete(r) => info!(link, "stream X'{r:02X}' complete"),
+        Event::StreamRefused { stream_rcb, reason } => {
+            warn!(
+                link,
+                reason = format!("{reason:02X?}"),
+                "stream X'{stream_rcb:02X}' refused"
+            )
+        }
+        Event::Note(m) => info!(link, "{m}"),
+    }
+}
+
+/// Offer the oldest queued file for this link, if the session is free.
+async fn offer_next(ctx: &mut Ctx, sending: &mut Sending, s: &mut Session) -> Vec<Action> {
+    if !s.is_connected() || s.is_sending() || sending.current.is_some() {
+        return Vec::new();
+    }
+    let Some(dir) = ctx.node.spool_dir.clone() else {
+        return Vec::new();
+    };
+    let now = Instant::now();
+    sending.refused.retain(|_, until| *until > now);
+    let skip: Vec<u32> = sending.refused.keys().copied().collect();
+    let link = ctx.link.name.clone();
+    let next = tokio::task::spawn_blocking(move || {
+        let ob = crate::spool::Spool::outbox(&dir);
+        let meta = ob
+            .list()
+            .into_iter()
+            .find(|m| m.link == link && !skip.contains(&m.id))?;
+        let records = ob.records(meta.id);
+        Some((meta, records))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((meta, records)) = next else {
+        return Vec::new();
+    };
+    let records = match records {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(link = %ctx.link.name, id = meta.id, "queued file unreadable, skipped: {e}");
+            sending.refused.insert(meta.id, now + REFUSED_WAIT);
+            return Vec::new();
+        }
+    };
+    match s.offer_file(
+        njord_proto::sendfile::STREAM,
+        records,
+        std::time::Instant::now(),
+    ) {
+        Some(a) => {
+            info!(
+                link = %ctx.link.name,
+                id = meta.id,
+                to = format!("{}({})", meta.to_node, meta.to_user),
+                "offering file"
+            );
+            sending.current = Some(meta);
+            a
+        }
+        None => Vec::new(),
+    }
+}
+
+/// The partner completed a file (C0): it has it, drop our copy.
+async fn file_sent(ctx: &mut Ctx, meta: crate::spool::FileMeta) {
+    let link = ctx.link.name.clone();
+    if let Some(dir) = ctx.node.spool_dir.clone() {
+        let id = meta.id;
+        let res =
+            tokio::task::spawn_blocking(move || crate::spool::Spool::outbox(&dir).delete(id)).await;
+        if let Ok(Err(e)) = res {
+            warn!(link, id, "sent file not removed from the outbox: {e}");
+        }
+    }
+    info!(
+        link,
+        id = meta.id,
+        to = format!("{}({})", meta.to_node, meta.to_user),
+        records = meta.records,
+        "file sent"
+    );
+    if let Err(e) = ctx
+        .to_router
+        .send((link, crate::router::FromLink::FileSent(Box::new(meta))))
+        .await
+    {
+        warn!("router gone: {e}");
+    }
+}
+
+/// Store a received object in the spool; true if it is durably stored.
+async fn store_file(
+    ctx: &mut Ctx,
+    stream_rcb: u8,
+    records: Vec<njord_proto::buffer::NjeRecord>,
+) -> bool {
+    let link = ctx.link.name.clone();
+    if let Some(t) = &mut ctx.trace {
+        t.note(&format!(
+            "file on stream X'{stream_rcb:02X}', {} records",
+            records.len()
+        ));
+    }
+    let Some(dir) = ctx.node.spool_dir.clone() else {
+        warn!(link, "file received without spool_dir");
+        return false;
+    };
+    let l = link.clone();
+    let res =
+        tokio::task::spawn_blocking(move || crate::spool::Spool::new(&dir).store(&l, &records))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|r| r);
+    match res {
+        Ok(meta) => {
+            info!(
+                link,
+                id = meta.id,
+                from = format!("{}({})", meta.from_node, meta.from_user),
+                to = format!("{}({})", meta.to_node, meta.to_user),
+                name = format!(
+                    "{} {}",
+                    meta.name.as_deref().unwrap_or(""),
+                    meta.ftype.as_deref().unwrap_or("")
+                ),
+                records = meta.records,
+                netdata = meta.netdata,
+                "file received"
+            );
+            if let Some(e) = &meta.error {
+                warn!(
+                    link,
+                    id = meta.id,
+                    "file headers not decoded, kept raw: {e}"
+                );
+            }
+            if let Err(e) = ctx
+                .to_router
+                .send((link, crate::router::FromLink::File(Box::new(meta))))
+                .await
+            {
+                warn!("router gone: {e}");
+            }
+            true
+        }
+        Err(e) => {
+            warn!(link, "file not stored, not acknowledged: {e}");
+            false
+        }
+    }
+}
