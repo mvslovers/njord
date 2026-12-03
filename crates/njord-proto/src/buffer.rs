@@ -375,6 +375,12 @@ impl NjeBuffer {
     pub fn sequence(&self) -> Option<u8> {
         (self.bcb & 0xF0 == 0x80).then_some(self.bcb & 0x0F)
     }
+
+    /// The count of a reset BCB `1010 cccc`: the next normal block is
+    /// expected with sequence `cccc`. `[Z p.148]`
+    pub fn reset_count(&self) -> Option<u8> {
+        (self.bcb & 0xF0 == 0xA0).then_some(self.bcb & 0x0F)
+    }
 }
 
 /// The content of one TTR record.

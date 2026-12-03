@@ -186,6 +186,10 @@ and send it as observed.
   strictly +1 mod 16 in every session of both captures; **no
   acknowledgement buffers** in between `[cap-a, cap-b]`. Signon I/J carry BCB
   `80`. Our side's signoff carried `90` (bypass) `[cap-a 11:29:47]`.
+- Reset `A0+n` seen from Ferrite's TCPNJE backend (DRNMIG1A, 2026-12-03;
+  Hercules does the same): after null blocks it keeps back, the next block
+  carries `A6`, the one after that `86`. njord takes the reset as "next
+  normal block is `cccc`" and notes only real gaps.
 
 ### 4.3 FCS `[Z p.151]`
 

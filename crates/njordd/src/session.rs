@@ -629,6 +629,9 @@ impl Session {
                 }
             }
             self.in_seq = Some(seq);
+        } else if let Some(next) = b.reset_count() {
+            // Hercules and Ferrite send one after null blocks they kept back.
+            self.in_seq = Some(next.wrapping_sub(1) & 0x0F);
         }
         self.peer_fcs = b.fcs;
         if let Some(ob) = &self.outbound {
@@ -1021,6 +1024,33 @@ mod tests {
         let free = NjeBuffer::new(0x80, FCS_ALL_ENABLED, Vec::new());
         let a = c.on_data(&Block::single(free.encode()).encode(), now);
         assert!(!sends(&a).is_empty(), "sent once released");
+    }
+
+    /// A reset BCB `A0+n` sets the expected count: the block `8n` after it
+    /// is in sequence (Ferrite, DRNMIG1A 2026-12-03: `A6` then `86`).
+    #[test]
+    fn reset_bcb_sets_expected_count() {
+        let now = Instant::now();
+        let (mut c, a) = Session::client(
+            cfg("DRNMIG9A", "DRNMIG9B"),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            now,
+        );
+        let mut s = Session::new(cfg("DRNMIG9B", "DRNMIG9A"), State::Closed, now);
+        assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
+        let notes = |c: &mut Session, bcb: u8| {
+            let b = NjeBuffer::new(bcb, FCS_ALL_ENABLED, Vec::new());
+            events(&c.on_data(&Block::single(b.encode()).encode(), now))
+                .into_iter()
+                .filter(|e| matches!(e, Event::Note(n) if n.starts_with("BCB")))
+                .count()
+        };
+        assert_eq!(notes(&mut c, 0x81), 0);
+        assert_eq!(notes(&mut c, 0xA6), 0);
+        assert_eq!(notes(&mut c, 0x86), 0, "in sequence after the reset");
+        assert_eq!(notes(&mut c, 0x87), 0);
+        assert_eq!(notes(&mut c, 0x8A), 1, "a real gap is still noted");
     }
 
     #[test]
