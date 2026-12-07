@@ -591,6 +591,8 @@ impl Session {
                 )
                 .expect("node name validated");
                 j.event = 0xFFFF_FFFF; // predefined connection, as RSCS sends it
+                // Answer an old partner in its own form: no NCCIFEAT.
+                j.short = s.short;
                 out.push(self.send_buffer(vec![j.to_record()], true, now));
                 (false, j)
             }
@@ -1235,6 +1237,45 @@ mod tests {
         assert_eq!(
             Signon::from_record(&b.records[0]).unwrap().kind,
             SignonKind::Response
+        );
+    }
+
+    /// RSCS Networking Release 2 (DRNMIG1B via Ferrite, 2026-12-07) dials
+    /// in and signs on with the 37-byte I without NCCIFEAT; njord answers
+    /// with a J of the same form.
+    #[test]
+    fn short_signon_gets_short_answer() {
+        let now = Instant::now();
+        let open = ControlRecord::new(
+            Kind::Open,
+            "DRNMIG1B",
+            Ipv4Addr::LOCALHOST,
+            "DRNMIG9A",
+            Ipv4Addr::LOCALHOST,
+            0,
+        )
+        .unwrap();
+        let (mut s, _) = Session::server(cfg("DRNMIG9A", "DRNMIG1B"), &open, now);
+        assert_eq!(
+            sends(&s.on_data(&Block::single(vec![0x01, 0x2D]).encode(), now)),
+            Block::single(vec![0x10, 0x70]).encode()
+        );
+        let mut i = Signon::new(SignonKind::Initial, "DRNMIG1B", 1012, 0).unwrap();
+        i.short = true;
+        i.resistance = 200;
+        let ibuf =
+            Block::single(NjeBuffer::new(0x80, FCS_ALL_ENABLED, vec![i.to_record()]).encode())
+                .encode();
+        let a = s.on_data(&ibuf, now);
+        assert!(has_up(&a));
+        let blk = Block::decode(&sends(&a)).unwrap();
+        let b = NjeBuffer::decode(&blk.records[0].data).unwrap();
+        let j = Signon::from_record(&b.records[0]).unwrap();
+        assert_eq!(j.kind, SignonKind::Response);
+        assert!(j.short, "J in the partner's 37-byte form");
+        assert_eq!(
+            b.records[0].encoded_len(),
+            njord_proto::nccr::SHORT_SIGNON_LEN
         );
     }
 

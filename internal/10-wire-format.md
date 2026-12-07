@@ -271,6 +271,13 @@ record in their buffer `[Z p.154]`.
 | 36 | 1 | NCCIFLG | 0 |
 | 37 | 4 | NCCIFEAT | feature bits |
 
+**Short form, 37 bytes.** RSCS Networking Release 2 (5748-XP1, 1982,
+driver DMTNJI; DRNMIG1B via Ferrite, 2026-12-07) sends I with NCCIDL `25`
+= 37: the record ends after NCCIFLG, there is no NCCIFEAT. Its NCCIREST is
+`00C8` (200). njord reads the missing features as 0 and answers with a J of
+the same 37-byte form. RSCS V2R2 (DRNMIG1C) already sends the 41-byte form
+with features `00000000`, V3 (DRNMIG1A) with `10000000`.
+
 The spec table lists NCCINODE at offset 4 in I and 3 in J `[Z p.141, 143]`;
 the capture has it at **3** in both `[cap-b 14:55:21]`. Use 3.
 

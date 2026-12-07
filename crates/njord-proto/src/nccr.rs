@@ -8,6 +8,10 @@ use crate::{Error, Result};
 /// Length of an I or J record from the RCB, as RSCS and NJE38 send it.
 pub const SIGNON_LEN: usize = 41;
 
+/// The older form without NCCIFEAT, ending after NCCIFLG, as RSCS
+/// Networking Release 2 (DMTNJI) sends it (DRNMIG1B, 2026-12-07).
+pub const SHORT_SIGNON_LEN: usize = 37;
+
 /// Feature bits, first byte of NCCIFEAT. `[Z p.141-142]`
 pub mod feature {
     pub const PREPARE: u8 = 0x80;
@@ -42,7 +46,10 @@ pub struct Signon {
     pub line_password: [u8; 8],
     pub node_password: [u8; 8],
     pub flags: u8,
+    /// Zero when the record has no NCCIFEAT (`short`).
     pub features: [u8; 4],
+    /// The record ends after NCCIFLG (37 bytes, no NCCIFEAT).
+    pub short: bool,
     /// Bytes beyond the 41-byte layout, if the partner sent a longer record.
     pub extension: Vec<u8>,
 }
@@ -60,6 +67,7 @@ impl Signon {
             node_password: [ebcdic::BLANK; 8],
             flags: 0,
             features: [features, 0, 0, 0],
+            short: false,
             extension: Vec::new(),
         })
     }
@@ -81,7 +89,8 @@ impl Signon {
             }
         };
         let b = &r.body;
-        if b.len() + 2 < SIGNON_LEN {
+        let short = b.len() + 2 == SHORT_SIGNON_LEN;
+        if b.len() + 2 < SIGNON_LEN && !short {
             return Err(Error::Truncated {
                 what: "signon",
                 need: SIGNON_LEN,
@@ -106,8 +115,13 @@ impl Signon {
             line_password: b[18..26].try_into().unwrap(),
             node_password: b[26..34].try_into().unwrap(),
             flags: b[34],
-            features: b[35..39].try_into().unwrap(),
-            extension: b[39..].to_vec(),
+            features: if short {
+                [0; 4]
+            } else {
+                b[35..39].try_into().unwrap()
+            },
+            short,
+            extension: if short { Vec::new() } else { b[39..].to_vec() },
         })
     }
 
@@ -116,6 +130,23 @@ impl Signon {
             SignonKind::Initial => nccr_srcb::INITIAL,
             SignonKind::Response => nccr_srcb::RESPONSE,
         };
+        if self.short {
+            let mut body = Vec::with_capacity(SHORT_SIGNON_LEN - 2);
+            body.push(SHORT_SIGNON_LEN as u8);
+            body.extend_from_slice(&self.node);
+            body.push(self.qualifier);
+            body.extend_from_slice(&self.event.to_be_bytes());
+            body.extend_from_slice(&self.resistance.to_be_bytes());
+            body.extend_from_slice(&self.buffer_size.to_be_bytes());
+            body.extend_from_slice(&self.line_password);
+            body.extend_from_slice(&self.node_password);
+            body.push(self.flags);
+            return NjeRecord {
+                rcb: rcb::NCCR,
+                srcb,
+                body,
+            };
+        }
         let mut body = Vec::with_capacity(SIGNON_LEN - 2 + self.extension.len());
         body.push((SIGNON_LEN + self.extension.len()) as u8);
         body.extend_from_slice(&self.node);
@@ -193,6 +224,41 @@ mod tests {
         let j = Signon::from_record(&NjeBuffer::decode(&RSCS_J).unwrap().records[0]).unwrap();
         assert_eq!(agreed_features(&s, &j), [0x10, 0, 0, 0]);
         assert_eq!(agreed_buffer_size(&s, &j), 1012);
+    }
+
+    /// Initial signon from RSCS Networking Release 2 (DMTNJI), DRNMIG1B
+    /// via Ferrite, 2026-12-07: 37 bytes, no NCCIFEAT.
+    const R2_I: [u8; 42] = [
+        0x10, 0x02, 0x80, 0x8F, 0xCF, 0xF0, 0xC9, 0x25, 0xC4, 0xD9, 0xD5, 0xD4, 0xC9, 0xC7, 0xF1,
+        0xC2, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC8, 0x03, 0xF4, 0x40, 0x40, 0x40, 0x40, 0x40,
+        0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x00,
+    ];
+
+    #[test]
+    fn decode_short_signon() {
+        let buf = NjeBuffer::decode(&R2_I).unwrap();
+        let s = Signon::from_record(&buf.records[0]).unwrap();
+        assert_eq!(s.kind, SignonKind::Initial);
+        assert_eq!(s.node_name(), "DRNMIG1B");
+        assert!(s.short);
+        assert_eq!(s.resistance, 200);
+        assert_eq!(s.buffer_size, 1012);
+        assert_eq!(s.features, [0; 4]);
+        assert_eq!(s.to_record().encoded_len(), SHORT_SIGNON_LEN);
+        assert_eq!(
+            NjeBuffer::new(0x80, FCS_ALL_ENABLED, vec![s.to_record()]).encode(),
+            R2_I
+        );
+    }
+
+    #[test]
+    fn signon_of_38_bytes_refused() {
+        let mut r = Signon::new(SignonKind::Initial, "X", 1012, 0)
+            .unwrap()
+            .to_record();
+        r.body.truncate(36);
+        r.body[0] = 38;
+        assert!(Signon::from_record(&r).is_err());
     }
 
     #[test]
