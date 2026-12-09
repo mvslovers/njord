@@ -79,8 +79,7 @@ impl Nmr {
             from_qual: data[29],
             msg: data[HEADER_LEN..].to_vec(),
         };
-        let expected = n.expected_msg_len();
-        if n.msg.len() != expected {
+        if !n.ml_matches() {
             return Err(Error::BadLength {
                 what: "NMRML",
                 offset: 3,
@@ -139,13 +138,21 @@ impl Nmr {
         self.kind() == Kind::Message && self.typ & typ::USERID_IN_MSG != 0
     }
 
-    /// NMRML excludes the timestamp of a message. `[Z p.137]`
-    fn expected_msg_len(&self) -> usize {
-        self.ml as usize + if self.has_timestamp() { 8 } else { 0 }
+    /// NMRML excludes the timestamp of a message `[Z p.137]`, but JES2 on
+    /// MVS/SP 1.3 counts it in; both are accepted.
+    fn ml_matches(&self) -> bool {
+        let len = self.msg.len();
+        let ml = self.ml as usize;
+        ml + if self.has_timestamp() { 8 } else { 0 } == len || (self.has_timestamp() && ml == len)
     }
 
+    /// NMRML for the current message. A received NMR keeps the form it
+    /// came in, so a relayed NMR goes out byte-identical.
     fn ml_for_msg(&self) -> u8 {
         let ts = if self.has_timestamp() { 8 } else { 0 };
+        if ts > 0 && self.ml as usize == self.msg.len() {
+            return self.ml;
+        }
         self.msg.len().saturating_sub(ts) as u8
     }
 
@@ -311,6 +318,46 @@ mod tests {
         let console = Nmr::message("DRNMIG9A", None, "DEARN", None, "hi").unwrap();
         assert_eq!(console.out, [0, 0, 0x41, 0, 0, 0, 0, 0]);
         assert_eq!(console.out_userid(), None);
+    }
+
+    /// Reply of JES2 (MVS/SP 1.3) at DRNMIG3B to `Q SYS` from MAINT at
+    /// DEARN, as received over DRNMIG1A: a timestamped message whose NMRML (0x34)
+    /// counts the timestamp.
+    const JES2_REPLY: [u8; 74] = [
+        0xC9, 0x20, 0x77, 0x00, 0x34, 0xC4, 0xC5, 0xC1, 0xD9, 0xD5, 0x84, 0xDB, 0xD4, 0xC1, 0xC9,
+        0xD5, 0xE3, 0x40, 0x40, 0x40, 0xC4, 0xD9, 0xD5, 0xD4, 0xC9, 0xC7, 0xF3, 0xC2, 0x40, 0xF2,
+        0xF3, 0x4B, 0xF4, 0xF1, 0x4B, 0xF2, 0xF9, 0x40, 0x40, 0x88, 0xCF, 0x5B, 0xC8, 0xC1, 0xE2,
+        0xD7, 0xF2, 0xF4, 0xF4, 0x40, 0xD8, 0x40, 0xE2, 0xE8, 0xE2, 0x40, 0x84, 0xCF, 0xC9, 0xD5,
+        0xE5, 0xC1, 0xD3, 0xC9, 0xC4, 0x40, 0xC3, 0xD6, 0xD4, 0xD4, 0xC1, 0xD5, 0xC4, 0x00,
+    ];
+
+    #[test]
+    fn jes2_ml_with_timestamp() {
+        let data = scb::decompress(&JES2_REPLY).unwrap();
+        let n = Nmr::decode(&data).unwrap();
+        assert_eq!(n.kind(), Kind::Message);
+        assert_eq!(n.ml, 52);
+        assert_eq!(n.msg.len(), 52);
+        assert_eq!(n.from_node(), "DRNMIG3B");
+        assert_eq!(n.to_node(), "DEARN");
+        assert_eq!(n.out_userid().as_deref(), Some("MAINT"));
+        assert_eq!(n.timestamp(), Some(&ebcdic::encode("23.41.29")[..]));
+        assert_eq!(n.text().trim(), "$HASP244 Q SYS     INVALID COMMAND");
+        assert_eq!(n.encode(), data);
+    }
+
+    #[test]
+    fn spec_ml_without_timestamp() {
+        let mut n = Nmr::message("A", None, "B", None, "hi").unwrap();
+        n.typ = 0;
+        n.msg = [ebcdic::encode("12.00.00"), ebcdic::encode("hi")].concat();
+        n.ml = 2;
+        let d = n.encode();
+        assert_eq!(d[3], 2);
+        assert_eq!(Nmr::decode(&d).unwrap(), n);
+        let mut bad = d.clone();
+        bad[3] = 5;
+        assert!(Nmr::decode(&bad).is_err());
     }
 
     #[test]

@@ -340,9 +340,11 @@ non-F0 record.
 - RSCS sets NMRECSID (origin userid in NMRMSG) for messages from a VM user
   `[Z p.139]`.
 - In all 61 NMRs of the captures, NMRML equals the length of NMRMSG. All
-  messages there have TYPE `04` (no timestamp), so the timestamp case (ML
-  excludes the 8-byte timestamp `[Z p.137]`) has not been seen yet
-  `[cap-a, cap-b]`.
+  messages there have TYPE `04` (no timestamp) `[cap-a, cap-b]`.
+- For a message with timestamp, NMRML excludes the 8-byte timestamp
+  `[Z p.137]`. JES2 on MVS/SP 1.3 counts it in: its reply to `Q SYS` has
+  TYPE `00`, NMRML `34` and a 52-byte NMRMSG (`23.41.29` + text). njord
+  accepts both forms and relays an NMR with the NMRML it came with.
 - Commands from RSCS's own users (RXSRV) look like the relayed one: FLAG
   `A0`, `77`, TYPE `00`, qualifiers `00` `[cap-b]`; `Nmr::command` builds
   exactly that.
