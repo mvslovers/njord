@@ -8,7 +8,8 @@ use crate::events::{self, ApiEvent, Events};
 use crate::inbox::{Inbox, StoredMessage};
 use crate::status::Registry;
 use njord_proto::nmr::{Kind, Nmr};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
@@ -112,6 +113,9 @@ pub enum Request {
         user: String,
         lines: Vec<String>,
     },
+    /// Held files for other nodes, listed from the spool: forward those
+    /// that have a route now.
+    Recheck(Vec<crate::spool::FileMeta>),
 }
 
 /// What the router takes over on reload (`lib.rs` has the rest).
@@ -145,6 +149,9 @@ pub struct Router {
     hold_days: u16,
     /// The router's own request queue, for work finished off its task.
     self_tx: Option<mpsc::Sender<Request>>,
+    /// Spool ids being forwarded right now, so a recheck does not queue
+    /// a file twice.
+    forwarding: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl Router {
@@ -181,6 +188,7 @@ impl Router {
             max_hops: cfg.node.max_hops,
             hold_days: cfg.node.hold_days,
             self_tx: None,
+            forwarding: Arc::default(),
             inbox: cfg
                 .node
                 .spool_dir
@@ -508,7 +516,10 @@ impl Router {
             );
         }
         let (id, max, meta) = (f.id, self.max_hops, f.clone());
+        self.forwarding.lock().unwrap().insert(id);
+        let busy = InFlight(self.forwarding.clone(), id);
         tokio::task::spawn_blocking(move || {
+            let _busy = busy;
             let spool = crate::spool::Spool::new(&dir);
             let hold = |why: String| {
                 warn!(
@@ -723,6 +734,63 @@ impl Router {
                 Err(e) => warn!(id, to, "notice for held file not queued: {e}"),
             }
         });
+    }
+
+    /// Look at the held files for other nodes again, at start and after a
+    /// reload: those without a mark (a routing loop, a route naming no
+    /// link) and those held on `*UNKNOWN`. Files on `*NOTHERE` are for
+    /// local users and stay as they are.
+    fn recheck_held(&self) {
+        let (Some(dir), Some(tx)) = (self.spool_dir.clone(), self.self_tx.clone()) else {
+            return;
+        };
+        let node = self.node.clone();
+        tokio::task::spawn_blocking(move || {
+            let held: Vec<_> = crate::spool::Spool::new(&dir)
+                .list()
+                .into_iter()
+                .filter(|m| {
+                    m.to_node != node
+                        && !m.to_node.is_empty()
+                        && m.error.is_none()
+                        && m.held.as_deref().is_none_or(|h| h == UNKNOWN)
+                })
+                .collect();
+            if !held.is_empty() {
+                let _ = tx.blocking_send(Request::Recheck(held));
+            }
+        });
+    }
+
+    /// Forward the rechecked files that have a route now, out of another
+    /// link than the one they came in on. The others stay held without a
+    /// word: the origin was told when the file was held first.
+    fn recheck(&mut self, files: Vec<crate::spool::FileMeta>) {
+        let snap = self.snapshot();
+        let mut stay = 0;
+        for f in files {
+            if self.forwarding.lock().unwrap().contains(&f.id) {
+                continue;
+            }
+            match snap.route(&f.to_node) {
+                Some((out, _)) if out != f.link && self.kick_tx.contains_key(&out) => {
+                    info!(
+                        id = f.id,
+                        out,
+                        to = format!("{}({})", f.to_node, f.to_user),
+                        "held file has a route now"
+                    );
+                    self.forward_file(&f, false);
+                }
+                _ => stay += 1,
+            }
+        }
+        if stay > 0 {
+            info!(
+                files = stay,
+                "held files for other nodes still without a route"
+            );
+        }
     }
 
     /// Delete held files whose `held_until` has passed, with a log line
@@ -977,6 +1045,11 @@ impl Router {
     /// Take over routes, links, users, own commands, max_hops and hold_days from a
     /// reloaded config. Node name and spool stay (they need a restart).
     fn reload(&mut self, r: Reload) {
+        self.reload_config(r);
+        self.recheck_held();
+    }
+
+    fn reload_config(&mut self, r: Reload) {
         let cfg = r.cfg;
         self.links = cfg.links.iter().map(|l| l.name.clone()).collect();
         self.routes = cfg
@@ -1002,6 +1075,7 @@ impl Router {
         match r {
             Request::Reload(r) => self.reload(*r),
             Request::Transferred(f) => self.arrived(*f, true),
+            Request::Recheck(files) => self.recheck(files),
             Request::LocalReplies {
                 request_id,
                 user,
@@ -1382,6 +1456,7 @@ pub async fn run(
     // Held files past their date: at start, then every 10 minutes.
     let mut expiry = tokio::time::interval(EXPIRY_CHECK);
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    router.recheck_held();
     loop {
         tokio::select! {
             Some((link, m)) = rx.recv() => match m {
@@ -1397,3 +1472,13 @@ pub async fn run(
 }
 
 const EXPIRY_CHECK: Duration = Duration::from_secs(600);
+
+/// Takes a spool id out of the forwarding set when the forward ends,
+/// whichever way.
+struct InFlight(Arc<Mutex<HashSet<u32>>>, u32);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}

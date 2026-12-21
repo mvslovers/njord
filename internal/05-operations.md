@@ -109,8 +109,13 @@ $MAINPID` in the unit. Before 2026-11-22 SIGHUP ended njordd.
   the other holds (loop, max_hops, jobs, undecodable). The date is fixed
   when the file is held: a reload changes it only for files held later.
   A transferred file that cannot be sent on is held again without a date.
-- Only files that arrive are forwarded; files already held in the spool
-  stay there when njordd starts.
+- At start and after every reload, njordd looks at the held files for
+  other nodes again (held on `*UNKNOWN`, or held without a mark for a
+  loop): a file that now has a route out of another link than the one it
+  came in on is forwarded, with an INFO line `held file has a route now`.
+  The others stay held without a word; the origin is not told a second
+  time. Files on `*NOTHERE` stay as they are. A file with another reason
+  to hold (max_hops, a job, undecodable) gets its WARN again each time.
 - Later: take the table over from the HNET platform (generated routes).
 
 ## Robustness
