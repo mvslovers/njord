@@ -3,7 +3,7 @@
 
 use crate::config::{Link, Node};
 use crate::session::{self, Action, CloseReason, Event, Session, SessionConfig};
-use crate::status::Registry;
+use crate::status::{Mode, Registry};
 use crate::trace::Trace;
 use njord_proto::control::{self, ControlRecord};
 use njord_proto::nmr::Nmr;
@@ -55,6 +55,16 @@ struct Ctx {
     files: mpsc::Receiver<()>,
     /// Received NMRs go to the router.
     to_router: mpsc::Sender<(String, crate::router::FromLink)>,
+    /// What the operator wants the link to do.
+    mode: watch::Receiver<Mode>,
+    /// False once the mode sender is gone (the link is being removed).
+    mode_open: bool,
+}
+
+impl Ctx {
+    fn mode(&self) -> Mode {
+        *self.mode.borrow()
+    }
 }
 
 /// The channels a link task is wired with.
@@ -89,6 +99,7 @@ pub async fn run(
     wiring: Wiring,
     status: Registry,
     mut stop: watch::Receiver<bool>,
+    mode: watch::Receiver<Mode>,
 ) {
     let Wiring {
         mut inbound,
@@ -116,21 +127,51 @@ pub async fn run(
         outbound,
         files,
         to_router,
+        mode,
+        mode_open: true,
     };
     let mut sending = Sending::default();
     let min = Duration::from_secs(ctx.link.retry_min_secs);
     let max = Duration::from_secs(ctx.link.retry_max_secs);
     let mut backoff = min;
     let mut next_dial = Instant::now();
-    info!(link = %ctx.link.name, connect = ?ctx.link.connect, "link started");
+    info!(link = %ctx.link.name, connect = ?ctx.link.connect, mode = ?ctx.mode(), "link started");
     loop {
         if *stop.borrow() {
             break;
         }
-        let can_dial = ctx.link.connect.is_some();
+        // Draining without a session: nothing left to finish.
+        if ctx.mode() == Mode::Drain {
+            ctx.status.set_mode(&ctx.link.name, Mode::Stopped);
+        }
+        let active = ctx.mode() == Mode::Active;
+        let can_dial = ctx.link.connect.is_some() && active;
         let outcome = tokio::select! {
             _ = sleep_until(next_dial), if can_dial => dial(&mut ctx, &mut sending, &mut inbound, &mut stop).await,
-            Some(inb) = inbound.recv() => Some(serve(&mut ctx, &mut sending, inb, &mut inbound, &mut stop).await),
+            Some(inb) = inbound.recv() => {
+                if active {
+                    Some(serve(&mut ctx, &mut sending, inb, &mut inbound, &mut stop).await)
+                } else {
+                    // Spec: NAK 04, temporary, retry later `[Z p.210]`.
+                    info!(link = %ctx.link.name, peer = %inb.peer, "link stopped, inbound OPEN refused");
+                    refuse(inb, control::reason::TEMPORARY, &ctx.link.name).await;
+                    None
+                }
+            }
+            r = ctx.mode.changed(), if ctx.mode_open => {
+                match r {
+                    Err(_) => ctx.mode_open = false,
+                    Ok(()) => {
+                        let m = *ctx.mode.borrow_and_update();
+                        info!(link = %ctx.link.name, mode = ?m, "link mode set");
+                        if m == Mode::Active {
+                            backoff = min;
+                            next_dial = Instant::now();
+                        }
+                    }
+                }
+                None
+            }
             // Queued files wait for the next signon.
             Some(()) = ctx.files.recv() => None,
             Some(n) = ctx.outbound.recv() => {
@@ -292,6 +333,7 @@ async fn drive(
     let mut was_up = false;
     let mut buf = vec![0u8; 16384];
     let mut stopping = false;
+    let mut draining = false;
     // A file offered in an earlier session is offered again from the start.
     sending.current = None;
     let mut poll = tokio::time::interval(OUTBOX_POLL);
@@ -355,11 +397,18 @@ async fn drive(
                 }
             }
         }
-        if look {
+        if look && !draining {
             follow.extend(offer_next(ctx, sending, &mut s).await);
         }
         if !follow.is_empty() {
             actions = follow;
+            continue;
+        }
+        if draining && !stopping && (!was_up || (sending.current.is_none() && s.is_idle())) {
+            info!(link = %ctx.link.name, "link drained, signing off");
+            ctx.status.set_mode(&ctx.link.name, Mode::Stopped);
+            stopping = true;
+            actions = s.stop(std::time::Instant::now());
             continue;
         }
         let deadline = s.deadline().map(Instant::from_std);
@@ -378,10 +427,42 @@ async fn drive(
                 actions = s.on_timer(std::time::Instant::now());
             }
             Some(()) = ctx.files.recv() => {
-                actions = offer_next(ctx, sending, &mut s).await;
+                if !draining {
+                    actions = offer_next(ctx, sending, &mut s).await;
+                }
             }
             _ = poll.tick() => {
-                actions = offer_next(ctx, sending, &mut s).await;
+                if !draining {
+                    actions = offer_next(ctx, sending, &mut s).await;
+                }
+            }
+            r = ctx.mode.changed(), if ctx.mode_open && !stopping => {
+                match r {
+                    Err(_) => ctx.mode_open = false,
+                    Ok(()) => {
+                        let m = *ctx.mode.borrow_and_update();
+                        match m {
+                        Mode::Stopped => {
+                            info!(link = %ctx.link.name, "link stopped by the operator, signing off");
+                            stopping = true;
+                            actions = s.stop(std::time::Instant::now());
+                        }
+                        Mode::Drain => {
+                            info!(link = %ctx.link.name, "link draining: no new files either way");
+                            draining = true;
+                            s.set_draining(true);
+                        }
+                        Mode::Active => {
+                            if draining {
+                                info!(link = %ctx.link.name, "drain cancelled");
+                                draining = false;
+                                s.set_draining(false);
+                                actions = offer_next(ctx, sending, &mut s).await;
+                            }
+                        }
+                        }
+                    }
+                }
             }
             Some(n) = ctx.outbound.recv() => {
                 match s.send_nmr(&n, std::time::Instant::now()) {

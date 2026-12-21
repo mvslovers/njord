@@ -34,6 +34,9 @@ usage: njord [--socket PATH] [--json] COMMAND ...
                              show your inbox (--clear: and empty it)
   set [msg on|off]           show or set CP SET MSG (messages on your terminals)
   links                      links and their state
+  link start|stop|drain NAME operators: start a stopped link, sign one off
+                             (incoming connections refused), or finish the
+                             files in flight, take no new ones, then stop
   routes                     routing table
   status                     own node
 
@@ -168,15 +171,30 @@ fn main() -> ExitCode {
         ["purge", id] => with_id(id, |id| {
             simple(&o, o.client.purge(id), |_| println!("file {id:04} purged"))
         }),
+        ["link", action @ ("start" | "stop" | "drain"), name] => {
+            simple(&o, o.client.link_control(name, action), |v| {
+                println!(
+                    "link {} {}",
+                    v["name"].as_str().unwrap_or(name),
+                    match v["mode"].as_str() {
+                        Some("active") => "started",
+                        Some("drain") => "draining",
+                        _ => "stopped",
+                    }
+                )
+            })
+        }
         ["links"] => simple(&o, o.client.links(), |v| {
             for l in v.as_array().into_iter().flatten() {
+                let up = l["up"].as_bool() == Some(true);
                 println!(
                     "{:<8} {:<8} since {}  signons {}{}",
                     l["name"].as_str().unwrap_or(""),
-                    if l["up"].as_bool() == Some(true) {
-                        "connect"
-                    } else {
-                        "active"
+                    match (l["mode"].as_str(), up) {
+                        (Some("drain"), true) => "draining",
+                        (Some("stopped"), false) => "stopped",
+                        (_, true) => "connect",
+                        (_, false) => "active",
                     },
                     l["since"].as_str().unwrap_or("-"),
                     l["signons"],

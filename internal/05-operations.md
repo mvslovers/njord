@@ -36,12 +36,24 @@ is not valid, njordd logs an ERROR and keeps the running config. Otherwise:
   `[api]` need a restart: njordd logs a WARN and keeps the old values.
 - Files already in the outbox keep the link they were queued for. Files
   for a removed link wait there until a link of that name exists again;
-  `njord cancel` takes them out. Held files in the spool are not looked at
-  again.
+  `njord cancel` takes them out. Held files for other nodes are looked at
+  again (see Routing).
+- A link stopped or draining with `njord link` stays so; a restart of
+  njordd starts every link again.
 - One INFO line `config reloaded` lists added, removed and restarted links.
 
 `systemctl reload njordd` does the same with `ExecReload=/bin/kill -HUP
 $MAINPID` in the unit. Before 2026-11-22 SIGHUP ended njordd.
+
+## Link control
+
+`njord link stop NAME` signs a link off and keeps it off: no dialling, and
+an incoming OPEN gets NAK 04 (retry later). `njord link start NAME` lets
+it dial and accept again at once. `njord link drain NAME` finishes the
+files in flight in both directions, offers no queued file and refuses new
+offers (B0), then signs off and leaves the link stopped. Operators only.
+`njord links` shows `stopped` and `draining`. Files for a stopped link
+wait in the outbox.
 
 ## Spool
 

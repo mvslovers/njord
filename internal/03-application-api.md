@@ -11,13 +11,24 @@ never speaks NJE itself, only to njord.
 - A Rust client library (`njord-client`) and a short Python example.
 - Versioned (`/v1/...`), OpenAPI description generated from the code.
 
-## Status (2026-12-02)
+## Status (2026-12-21)
 
 Built: Unix socket with per-user rights, SSE events, `njord-client`, every
-operation in the table below except link control. Not built: TCP access
-with a token, WebSocket, OpenAPI description, the Python example, link
-control (`/v1/links/{name}/start|stop|drain`), the events `file.failed`,
-`link.error`, and the per-node command queue.
+operation in the table below. Not built: TCP access with a token,
+WebSocket, OpenAPI description, the Python example, the events
+`file.failed`, `link.error`, and the per-node command queue.
+
+Link control (2026-12-21): `POST /v1/links/{name}/start|stop|drain`,
+operators only (403 otherwise, 404 for an unknown link or action),
+answers `{name, mode}` with the mode now set: `active`, `drain` or
+`stopped`. `GET /v1/links` shows each link's `mode`. A stopped link signs
+off, does not dial and refuses an incoming OPEN with NAK 04 (temporary,
+retry later `[Z p.210]`). `drain` stops offering queued files, refuses new
+offers from the partner with B0 (reason X'0C08' "stream drained"), lets
+the streams in flight finish, then signs off and is `stopped`; draining a
+stopped link leaves it stopped. The mode is not in the config: a reload
+keeps it (also for a link it restarts), a restart of njordd starts every
+link `active`.
 
 ## Operations
 

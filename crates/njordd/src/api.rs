@@ -211,9 +211,53 @@ async fn get_command(
 struct LinkOut {
     name: String,
     up: bool,
+    /// `active`, `drain` or `stopped`, as set by an operator.
+    mode: crate::status::Mode,
     since: Option<String>,
     signons: u64,
     last_down: Option<String>,
+}
+
+/// Start, stop or drain a link; operators only. Answers with the mode
+/// now set; the link gets there in its own time (`drain` waits for the
+/// streams in flight).
+async fn post_link_control(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Path((name, action)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    use crate::status::Mode;
+    let w = who(&st, peer.uid)?;
+    if !w.ops {
+        return Err(ApiError::forbidden(
+            "only operators may start, stop or drain links",
+        ));
+    }
+    let mode = match action.as_str() {
+        "start" => Mode::Active,
+        "stop" => Mode::Stopped,
+        "drain" => Mode::Drain,
+        _ => {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no link action {action:?}"),
+            ));
+        }
+    };
+    let name = name.to_uppercase();
+    let before = st
+        .status
+        .mode(&name)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no link {name}")))?;
+    // Drain of a stopped link changes nothing: it stays stopped.
+    let mode = if mode == Mode::Drain && before == Mode::Stopped {
+        Mode::Stopped
+    } else {
+        mode
+    };
+    st.status.set_mode(&name, mode);
+    info!(link = %name, user = %w.user, ?before, ?mode, "link {action} by API");
+    Ok(Json(serde_json::json!({ "name": name, "mode": mode })).into_response())
 }
 
 async fn get_links(State(st): State<AppState>) -> Result<Json<Vec<LinkOut>>, ApiError> {
@@ -226,6 +270,7 @@ async fn get_links(State(st): State<AppState>) -> Result<Json<Vec<LinkOut>>, Api
                 LinkOut {
                     name: name.clone(),
                     up: *up,
+                    mode: st.status.mode(name).unwrap_or_default(),
                     since: s
                         .as_ref()
                         .map(|s| humantime::format_rfc3339_seconds(s.since).to_string()),
@@ -772,6 +817,7 @@ pub async fn serve(
         .route("/v1/commands", post(post_command))
         .route("/v1/commands/{id}", get(get_command))
         .route("/v1/links", get(get_links))
+        .route("/v1/links/{name}/{action}", post(post_link_control))
         .route("/v1/routes", get(get_routes))
         .route("/v1/status", get(get_status))
         .route("/v1/events", get(get_events))

@@ -236,6 +236,11 @@ impl Client {
         self.json("GET", "/v1/links", None)
     }
 
+    /// Start, stop or drain a link (`action`); operators only.
+    pub fn link_control(&self, name: &str, action: &str) -> Result<Value> {
+        self.json("POST", &format!("/v1/links/{name}/{action}"), None)
+    }
+
     pub fn routes(&self) -> Result<Value> {
         self.json("GET", "/v1/routes", None)
     }

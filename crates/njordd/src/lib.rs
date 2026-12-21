@@ -72,12 +72,14 @@ fn spawn_link(
         allow_from: l.allow_from.clone(),
         tx,
     };
+    let mode = status.control_for(&l.name);
     let task = tokio::spawn(link::run(
         node.clone(),
         l.clone(),
         wiring,
         status.clone(),
         stop_rx,
+        mode,
     ));
     // Files may be waiting in the outbox for this link.
     let _ = kick_tx.try_send(());

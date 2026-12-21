@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
 pub struct LinkStatus {
@@ -13,11 +14,26 @@ pub struct LinkStatus {
     pub last_down: Option<String>,
 }
 
+/// What an operator wants a link to do. Set at runtime, not in the
+/// config: a restart starts every link `Active` again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Dial and accept connections (the default).
+    #[default]
+    Active,
+    /// Finish the streams in flight, take no new ones, then sign off.
+    Drain,
+    /// Signed off: no dialling, incoming connections refused.
+    Stopped,
+}
+
 /// Link status plus the event stream; cheap to clone.
 #[derive(Clone, Default)]
 pub struct Registry(
     Arc<Mutex<HashMap<String, LinkStatus>>>,
     crate::events::Events,
+    Arc<Mutex<HashMap<String, watch::Sender<Mode>>>>,
 );
 
 impl Registry {
@@ -36,6 +52,33 @@ impl Registry {
     /// Forget a link that a reload removed.
     pub(crate) fn remove(&self, link: &str) {
         self.0.lock().unwrap().remove(link);
+        self.2.lock().unwrap().remove(link);
+    }
+
+    /// The mode control of a newly started link task. A link that is
+    /// started again (changed by a reload) keeps the mode it had.
+    pub(crate) fn control_for(&self, link: &str) -> watch::Receiver<Mode> {
+        let mut m = self.2.lock().unwrap();
+        let mode = m.get(link).map(|t| *t.borrow()).unwrap_or_default();
+        let (tx, rx) = watch::channel(mode);
+        m.insert(link.to_string(), tx);
+        rx
+    }
+
+    /// The mode of a link, None if there is no such link.
+    pub fn mode(&self, link: &str) -> Option<Mode> {
+        self.2.lock().unwrap().get(link).map(|t| *t.borrow())
+    }
+
+    /// Set the mode of a link; false if there is no such link.
+    pub fn set_mode(&self, link: &str, mode: Mode) -> bool {
+        match self.2.lock().unwrap().get(link) {
+            Some(t) => {
+                t.send_replace(mode);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn set_up(&self, link: &str) {

@@ -195,6 +195,8 @@ pub struct Session {
     /// A null buffer owed to the partner during signon (paced).
     null_due: Option<Instant>,
     signon_nulls: u32,
+    /// Draining: new stream offers are refused with B0.
+    draining: bool,
 }
 
 impl Session {
@@ -212,6 +214,7 @@ impl Session {
             inbound: Default::default(),
             storing: Default::default(),
             outbound: None,
+            draining: false,
             peer_fcs: FCS_ALL_ENABLED,
             agreed_buffer,
             null_due: None,
@@ -340,6 +343,17 @@ impl Session {
     /// True while an offered object is not yet completed or refused.
     pub fn is_sending(&self) -> bool {
         self.outbound.is_some()
+    }
+
+    /// Refuse new stream offers (B0) while draining; streams in flight go
+    /// on.
+    pub fn set_draining(&mut self, on: bool) {
+        self.draining = on;
+    }
+
+    /// No stream in flight either way.
+    pub fn is_idle(&self) -> bool {
+        self.outbound.is_none() && self.inbound.is_empty() && self.storing.is_empty()
     }
 
     /// Send the granted object: records packed into buffers of at most the
@@ -654,12 +668,18 @@ impl Session {
                 Some(RecordType::RequestInit { stream_rcb }) => {
                     let busy = self.inbound.contains_key(&stream_rcb)
                         || self.storing.contains(&stream_rcb);
-                    if !self.cfg.accept_files || busy {
+                    if !self.cfg.accept_files || self.draining || busy {
                         // Spec: an offer for an active stream gets B0, the
                         // connection stays `[Z p.152]`.
                         out.push(Action::Event(Event::Note(format!(
                             "peer offers stream X'{stream_rcb:02X}', refused ({})",
-                            if busy { "stream busy" } else { "no spool" }
+                            if busy {
+                                "stream busy"
+                            } else if self.draining {
+                                "link draining"
+                            } else {
+                                "no spool"
+                            }
                         ))));
                         out.push(self.send_buffer(
                             vec![NjeRecord::compressed(
@@ -1000,6 +1020,48 @@ mod tests {
             }]
         );
         assert!(!c.is_sending());
+    }
+
+    /// Draining: a stream in flight goes on to its end, a new offer gets
+    /// B0, and the session is idle once the stored file is acknowledged.
+    #[test]
+    fn draining_refuses_new_offers() {
+        let now = Instant::now();
+        let (mut c, a) = Session::client(
+            cfg("DRNMIG9A", "DRNMIG9B"),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            now,
+        );
+        let mut s = Session::new(cfg("DRNMIG9B", "DRNMIG9A"), State::Closed, now);
+        assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
+        assert!(s.is_idle());
+        let offer = c.offer_file(0x99, sample_file(3), now).unwrap();
+        let grant = s.on_data(&sends(&offer), now);
+        s.set_draining(true);
+        let data = c.on_data(&sends(&grant), now);
+        let got = s.on_data(&sends(&data), now);
+        assert!(matches!(
+            events(&got).first(),
+            Some(Event::FileReceived { .. })
+        ));
+        assert!(!s.is_idle(), "stored file not yet acknowledged");
+        let c0 = s.file_stored(0x99, true, now);
+        assert_eq!(
+            events(&c.on_data(&sends(&c0), now)),
+            vec![Event::StreamComplete(0x99)]
+        );
+        assert!(s.is_idle());
+        let offer = c.offer_file(0x99, sample_file(3), now).unwrap();
+        let b0 = s.on_data(&sends(&offer), now);
+        assert_eq!(
+            events(&c.on_data(&sends(&b0), now)),
+            vec![Event::StreamRefused {
+                stream_rcb: 0x99,
+                reason: REFUSE_REASON.to_vec()
+            }]
+        );
+        assert!(s.is_idle());
     }
 
     /// A0 while the partner's FCS holds the stream: wait for an FCS that
