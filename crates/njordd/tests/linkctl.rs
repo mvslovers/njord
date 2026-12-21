@@ -63,7 +63,7 @@ async fn signed_off(p: &mut Peer) {
                 Action::Close(CloseReason::PeerSignoff) => return,
                 Action::Close(r) => panic!("closed: {r}"),
                 Action::Send(b) => p.stream.write_all(&b).await.unwrap(),
-                Action::Event(_) => {}
+                Action::Event(e) => p.events.push(e),
             }
         }
     }
@@ -227,4 +227,111 @@ async fn stopped_link_does_not_dial() {
         .expect("no dial after start")
         .unwrap();
     stop.send(true).unwrap();
+}
+
+/// Drain with a file coming in: it is finished and acknowledged, a second
+/// offer gets B0, a queued file is not offered, then the link signs off.
+#[tokio::test(flavor = "multi_thread")]
+async fn drain_finishes_the_stream_in_flight() {
+    use njord_proto::buffer::{NjeRecord, rcb};
+    use njordd::session::Event;
+    let dir = std::env::temp_dir().join(format!("njord-drain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spool = dir.join("spool");
+    let port = free_port();
+    let cfg = Config::parse(&format!(
+        r#"
+        [node]
+        name = "NJTEST"
+        listen = "127.0.0.1:{port}"
+        spool_dir = "{}"
+
+        [users]
+        terminals = false
+
+        [[link]]
+        name = "PEER"
+        allow_from = ["127.0.0.1"]
+        "#,
+        spool.display()
+    ))
+    .unwrap();
+    let status = Registry::default();
+    let (stop, stop_rx) = watch::channel(false);
+    tokio::spawn(njordd::run(cfg, status.clone(), stop_rx));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut p = Peer::connect(port, "PEER", "NJTEST").await;
+    wait_for("PEER up", || status.get("PEER").is_some_and(|s| s.up)).await;
+
+    // The peer offers a file and gets A0.
+    let a =
+        p.s.send_records(
+            vec![NjeRecord::control(rcb::REQUEST_INIT, 0x99)],
+            std::time::Instant::now(),
+        )
+        .unwrap();
+    p.apply(a).await;
+    p.wait_event(|e| matches!(e, Event::StreamGranted(0x99)))
+        .await;
+
+    // Drain now; a file queued for PEER is not offered.
+    assert!(status.set_mode("PEER", Mode::Drain));
+    njordd::spool::Spool::outbox(&spool)
+        .submit("PEER", |_| {
+            common::punch_file("NJTEST", "OP", "PEER", "BOB", &["queued"])
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A second offer is refused.
+    let a =
+        p.s.send_records(
+            vec![NjeRecord::control(rcb::REQUEST_INIT, 0xA9)],
+            std::time::Instant::now(),
+        )
+        .unwrap();
+    p.apply(a).await;
+    assert!(matches!(
+        p.wait_event(|e| matches!(e, Event::StreamRefused { .. }))
+            .await,
+        Event::StreamRefused {
+            stream_rcb: 0xA9,
+            ..
+        }
+    ));
+
+    // The file in flight is finished and acknowledged (C0).
+    for r in common::punch_file("PEER", "OP", "NJTEST", "BOB", &["in", "flight"]) {
+        let a =
+            p.s.send_records(vec![r], std::time::Instant::now())
+                .unwrap();
+        p.apply(a).await;
+    }
+    let eof = NjeRecord {
+        rcb: 0x99,
+        srcb: 0x80,
+        body: vec![0],
+    };
+    let a =
+        p.s.send_records(vec![eof], std::time::Instant::now())
+            .unwrap();
+    p.apply(a).await;
+
+    // C0, then signoff (often in one read); the link is stopped, the
+    // queued file still queued.
+    signed_off(&mut p).await;
+    assert!(p.events.contains(&Event::StreamComplete(0x99)));
+    wait_for("drained link stopped", || {
+        status.mode("PEER") == Some(Mode::Stopped)
+    })
+    .await;
+    assert!(
+        !p.events
+            .iter()
+            .any(|e| matches!(e, Event::FileReceived { .. }))
+    );
+    assert_eq!(njordd::spool::Spool::outbox(&spool).list().len(), 1);
+    assert_eq!(njordd::spool::Spool::new(&spool).list().len(), 1);
+    stop.send(true).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

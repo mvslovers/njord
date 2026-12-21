@@ -288,6 +288,14 @@ async fn dial(
             },
             Some(inb) = inbound.recv() => refuse(inb, control::reason::ACTIVE_OPEN, &ctx.link.name).await,
             _ = stop.changed() => return None,
+            r = ctx.mode.changed(), if ctx.mode_open => {
+                if r.is_err() {
+                    ctx.mode_open = false;
+                } else if ctx.mode() != Mode::Active {
+                    // Stopped while connecting: no OPEN goes out.
+                    return None;
+                }
+            }
         }
     };
     tune(&stream, &ctx.link);
