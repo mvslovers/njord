@@ -537,30 +537,9 @@ impl Router {
                     let _ = spool.save_meta(&m);
                 }
             };
-            let mut records = match spool.records(id) {
+            let (queued, hops) = match copy_to_outbox(&dir, id, &out, max) {
                 Ok(r) => r,
-                Err(e) => return hold(format!("not readable: {e}")),
-            };
-            // SYSOUT streams are RCB X'99'-X'F9', SYSIN X'98'-X'F8' [Z p.155].
-            if records.iter().any(|r| r.rcb & 0x8F != 0x89) {
-                return hold("not a SYSOUT file (jobs are not forwarded yet)".into());
-            }
-            let hops = match njord_proto::job::bump_hops(&mut records) {
-                Ok(h) => h,
-                Err(e) => return hold(format!("no job header hop count: {e}")),
-            };
-            if hops > max {
-                return hold(format!(
-                    "hop count {hops} over max_hops {max} (routing loop?)"
-                ));
-            }
-            // The outbox sends on stream 1, as our own files.
-            for r in &mut records {
-                r.rcb = njord_proto::sendfile::STREAM;
-            }
-            let queued = match crate::spool::Spool::outbox(&dir).submit(&out, |_| records) {
-                Ok(m) => m,
-                Err(e) => return hold(format!("not queued on {out}: {e}")),
+                Err(why) => return hold(why),
             };
             // Queued durably first, then out of the spool: a crash in
             // between leaves two copies, never none.
@@ -1473,6 +1452,49 @@ pub async fn run(
 }
 
 const EXPIRY_CHECK: Duration = Duration::from_secs(600);
+
+/// Copy spool file `id` into the queue for link `out`, piece by piece, with
+/// its hop count one up. Returns the queued file and the count, or why it
+/// cannot go on. Blocking.
+fn copy_to_outbox(
+    dir: &std::path::Path,
+    id: u32,
+    out: &str,
+    max: u16,
+) -> Result<(crate::spool::FileMeta, u16), String> {
+    use crate::spool::Spool;
+    let unreadable = |e| format!("not readable: {e}");
+    let not_queued = |e| format!("not queued on {out}: {e}");
+    let mut from = Spool::new(dir).reader(id).map_err(unreadable)?;
+    let mut to = Spool::outbox(dir).create().map_err(not_queued)?;
+    let mut hops = None;
+    loop {
+        let (mut records, last) = from.chunk(64 * 1024).map_err(unreadable)?;
+        // SYSOUT streams are RCB X'99'-X'F9', SYSIN X'98'-X'F8' [Z p.155].
+        if records.iter().any(|r| r.rcb & 0x8F != 0x89) {
+            return Err("not a SYSOUT file (jobs are not forwarded yet)".into());
+        }
+        // The job header is in the first piece.
+        if hops.is_none() {
+            let h = njord_proto::job::bump_hops(&mut records)
+                .map_err(|e| format!("no job header hop count: {e}"))?;
+            if h > max {
+                return Err(format!("hop count {h} over max_hops {max} (routing loop?)"));
+            }
+            hops = Some(h);
+        }
+        // The outbox keeps files for stream 1; the link picks the stream.
+        for r in &mut records {
+            r.rcb = njord_proto::sendfile::STREAM;
+        }
+        to.append(&records).map_err(not_queued)?;
+        if last {
+            break;
+        }
+    }
+    let queued = to.finish(out).map_err(not_queued)?;
+    Ok((queued, hops.unwrap_or(0)))
+}
 
 /// Takes a spool id out of the forwarding set when the forward ends,
 /// whichever way.

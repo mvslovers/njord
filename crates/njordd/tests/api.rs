@@ -412,6 +412,18 @@ async fn file_goes_out() {
     );
     assert!(bad_name.contains("not a CMS file name"), "{bad_name}");
 
+    // Over the limit for one request: a clear answer, not a broken pipe.
+    let c = client.clone();
+    let too_big = tokio::task::spawn_blocking(move || {
+        let l = vec!["x".repeat(1000); 68_000];
+        c.send_file("BOB@PEER", "A", "B", &l, None)
+            .unwrap_err()
+            .to_string()
+    })
+    .await
+    .unwrap();
+    assert!(too_big.contains("too big"), "{too_big}");
+
     // RECFM F: a line longer than LRECL refuses the file.
     let c = client.clone();
     let too_long = tokio::task::spawn_blocking(move || {

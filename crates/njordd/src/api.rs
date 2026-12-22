@@ -8,7 +8,7 @@
 use crate::events::{ApiEvent, Events};
 use crate::router::Request;
 use axum::extract::connect_info::{self, ConnectInfo};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -544,6 +544,10 @@ async fn delete_spool_file(
     Ok(Json(serde_json::json!({ "purged": id })).into_response())
 }
 
+/// Largest request that hands in a file (axum's default is 2 MB). The whole
+/// file is in memory while it is queued.
+const FILE_MAX: usize = 64 * 1024 * 1024;
+
 #[derive(Deserialize)]
 struct FileIn {
     /// `USER@NODE`.
@@ -857,7 +861,10 @@ pub async fn serve(
             "/v1/spool/{id}",
             get(get_spool_file).delete(delete_spool_file),
         )
-        .route("/v1/files", post(post_file))
+        .route(
+            "/v1/files",
+            post(post_file).layer(DefaultBodyLimit::max(FILE_MAX)),
+        )
         .route("/v1/outbox", get(get_outbox))
         .route("/v1/outbox/{id}", axum::routing::delete(delete_outbox))
         .with_state(st);

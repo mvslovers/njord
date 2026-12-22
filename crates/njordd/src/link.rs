@@ -5,6 +5,7 @@ use crate::config::{Link, Node};
 use crate::session::{self, Action, CloseReason, Event, Session, SessionConfig};
 use crate::status::{Mode, Registry};
 use crate::trace::Trace;
+use njord_proto::buffer::NjeRecord;
 use njord_proto::control::{self, ControlRecord};
 use njord_proto::nmr::Nmr;
 use std::hash::BuildHasher;
@@ -79,6 +80,35 @@ pub struct Wiring {
 const OUTBOX_POLL: Duration = Duration::from_secs(60);
 /// How long a file the partner refused (B0) waits before the next offer.
 const REFUSED_WAIT: Duration = Duration::from_secs(300);
+
+type Receiving = std::collections::BTreeMap<u8, crate::spool::NewFile>;
+
+/// Write the records of a file still coming in.
+async fn append(
+    ctx: &Ctx,
+    receiving: &mut Receiving,
+    rcb: u8,
+    records: Vec<NjeRecord>,
+) -> std::io::Result<()> {
+    let part = receiving.remove(&rcb);
+    let dir = ctx
+        .node
+        .spool_dir
+        .clone()
+        .ok_or_else(|| std::io::Error::other("no spool_dir"))?;
+    let f = tokio::task::spawn_blocking(move || {
+        let mut f = match part {
+            Some(f) => f,
+            None => crate::spool::Spool::new(&dir).create()?,
+        };
+        f.append(&records)?;
+        Ok::<_, std::io::Error>(f)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    receiving.insert(rcb, f);
+    Ok(())
+}
 
 /// File data is read from the spool in pieces of about this size.
 const READ_CHUNK: usize = 32 * 1024;
@@ -373,6 +403,8 @@ async fn drive(
     // Files offered in an earlier session are offered again from the start.
     sending.current.clear();
     let (mut rd, mut wr) = stream.split();
+    // Files coming in, by stream RCB, written to the spool as they come.
+    let mut receiving = Receiving::new();
     // Bytes the line has not taken yet.
     let mut unsent: Vec<u8> = Vec::new();
     let mut poll = tokio::time::interval(OUTBOX_POLL);
@@ -411,7 +443,10 @@ async fn drive(
                     stream_rcb,
                     records,
                 }) => {
-                    let ok = store_file(ctx, stream_rcb, records).await;
+                    let ok = {
+                        let part = receiving.remove(&stream_rcb);
+                        store_file(ctx, stream_rcb, part, records).await
+                    };
                     follow.extend(s.file_stored(stream_rcb, ok, std::time::Instant::now()));
                 }
                 Action::Send(bytes) => {
@@ -447,6 +482,16 @@ async fn drive(
             ctx.status.set_mode(&ctx.link.name, Mode::Stopped);
             stopping = true;
             actions = s.stop(std::time::Instant::now());
+            continue;
+        }
+        for (rcb, records) in s.take_received(READ_CHUNK) {
+            if let Err(e) = append(ctx, &mut receiving, rcb, records).await {
+                warn!(link = %ctx.link.name, "file not stored, signing off: {e}");
+                actions = s.abort_receive();
+                break;
+            }
+        }
+        if !actions.is_empty() {
             continue;
         }
         // File data goes out one buffer at a time, once the line took the
@@ -718,25 +763,29 @@ async fn file_sent(ctx: &mut Ctx, meta: crate::spool::FileMeta) {
 async fn store_file(
     ctx: &mut Ctx,
     stream_rcb: u8,
-    records: Vec<njord_proto::buffer::NjeRecord>,
+    part: Option<crate::spool::NewFile>,
+    records: Vec<NjeRecord>,
 ) -> bool {
     let link = ctx.link.name.clone();
     if let Some(t) = &mut ctx.trace {
-        t.note(&format!(
-            "file on stream X'{stream_rcb:02X}', {} records",
-            records.len()
-        ));
+        t.note(&format!("file on stream X'{stream_rcb:02X}' received"));
     }
     let Some(dir) = ctx.node.spool_dir.clone() else {
         warn!(link, "file received without spool_dir");
         return false;
     };
     let l = link.clone();
-    let res =
-        tokio::task::spawn_blocking(move || crate::spool::Spool::new(&dir).store(&l, &records))
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))
-            .and_then(|r| r);
+    let res = tokio::task::spawn_blocking(move || {
+        let mut f = match part {
+            Some(f) => f,
+            None => crate::spool::Spool::new(&dir).create()?,
+        };
+        f.append(&records)?;
+        f.finish(&l)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))
+    .and_then(|r| r);
     match res {
         Ok(meta) => {
             info!(

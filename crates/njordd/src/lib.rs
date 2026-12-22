@@ -125,6 +125,11 @@ pub async fn run_reloadable(
     stop: watch::Receiver<bool>,
     mut reload: mpsc::Receiver<Config>,
 ) -> std::io::Result<()> {
+    if let Some(dir) = &cfg.node.spool_dir {
+        // Before any link or request writes there.
+        spool::Spool::new(dir).clean();
+        spool::Spool::outbox(dir).clean();
+    }
     let node = Arc::new(cfg.node.clone());
     let (to_router, router_rx) = mpsc::channel(256);
     let mut links: Vec<LinkTask> = cfg

@@ -145,10 +145,16 @@ impl Client {
         }
         req.push_str("\r\n");
         req.push_str(&body);
-        s.write_all(req.as_bytes()).map_err(other)?;
+        // A refused request (too big) is answered before it is read in full:
+        // the answer says more than the write error.
+        let written = s.write_all(req.as_bytes());
         let mut r = BufReader::new(s);
         let mut line = String::new();
-        r.read_line(&mut line).map_err(other)?;
+        let read = r.read_line(&mut line);
+        if line.is_empty() {
+            written.map_err(other)?;
+        }
+        read.map_err(other)?;
         let status: u16 = line
             .split_whitespace()
             .nth(1)
@@ -191,14 +197,19 @@ impl Client {
         let v: Value = if text.trim().is_empty() {
             Value::Null
         } else {
-            serde_json::from_str(&text)
-                .map_err(|e| Error::Other(format!("bad JSON from njordd: {e}")))?
+            match serde_json::from_str(&text) {
+                Ok(v) => v,
+                // Not from our handlers, e.g. HTTP 413 as plain text.
+                Err(_) if !(200..300).contains(&status) => Value::Null,
+                Err(e) => return Err(Error::Other(format!("bad JSON from njordd: {e}"))),
+            }
         };
         if !(200..300).contains(&status) {
             let message = v
                 .get("error")
                 .and_then(Value::as_str)
                 .map(str::to_string)
+                .or_else(|| (status == 413).then(|| "too big for njordd to take".into()))
                 // No error text: an endpoint this daemon lacks (older
                 // version) or a proxy in between.
                 .unwrap_or_else(|| format!("njordd answered HTTP {status} for {method} {path}"));

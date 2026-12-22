@@ -188,3 +188,99 @@ async fn files_go_at_the_same_time() {
     until_quiet(&mut p, Duration::from_millis(300)).await;
     assert_eq!(n.queued(), 0);
 }
+
+/// Two big files from the partner at the same time, records mixed buffer by
+/// buffer: each is stored as sent. A file cut off by a lost connection
+/// leaves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_come_at_the_same_time() {
+    use njord_proto::buffer::rcb;
+    let n = Node::start("in", 1).await;
+    let mut p = Peer::connect(n.port, "PEER", "NJTEST").await;
+    let on = |f: Vec<NjeRecord>, rcb: u8| -> Vec<NjeRecord> {
+        let eof = NjeRecord {
+            rcb,
+            srcb: 0x80,
+            body: vec![0],
+        };
+        f.into_iter()
+            .map(|mut r| {
+                r.rcb = rcb;
+                r
+            })
+            .chain([eof])
+            .collect()
+    };
+    let a = on(punch(4000, 'A'), 0x99);
+    let b = on(punch(5000, 'B'), 0xA9);
+    for s in [0x99, 0xA9] {
+        let r = vec![NjeRecord::control(rcb::REQUEST_INIT, s)];
+        let act = p.s.send_records(r, Instant::now()).unwrap();
+        p.apply(act).await;
+        p.wait_event(|e| *e == Event::StreamGranted(s)).await;
+    }
+    let (mut ca, mut cb) = (a.chunks(10), b.chunks(10));
+    loop {
+        let (x, y) = (ca.next(), cb.next());
+        if x.is_none() && y.is_none() {
+            break;
+        }
+        for c in [x, y].into_iter().flatten() {
+            let act = p.s.send_records(c.to_vec(), Instant::now()).unwrap();
+            p.apply(act).await;
+        }
+    }
+    p.wait_event(|e| *e == Event::StreamComplete(0x99)).await;
+    p.wait_event(|e| *e == Event::StreamComplete(0xA9)).await;
+    let sp = Spool::new(&n.dir);
+    let mut got = sp.list();
+    got.sort_by_key(|m| m.records);
+    assert_eq!(
+        got.iter().map(|m| m.records).collect::<Vec<_>>(),
+        [4000, 5000]
+    );
+    for (m, sent) in got.iter().zip([&a, &b]) {
+        let stored = sp.records(m.id).unwrap();
+        assert!(data(&stored) == data(&sent[..sent.len() - 1]), "differs");
+        assert_eq!(m.to_user, "BOB");
+    }
+
+    // Cut off in the middle.
+    let r = vec![NjeRecord::control(rcb::REQUEST_INIT, 0x99)];
+    let act = p.s.send_records(r, Instant::now()).unwrap();
+    p.apply(act).await;
+    p.wait_event(|e| *e == Event::StreamGranted(0x99)).await;
+    for c in a[..3000].chunks(10) {
+        let act = p.s.send_records(c.to_vec(), Instant::now()).unwrap();
+        p.apply(act).await;
+    }
+    let half = || {
+        std::fs::read_dir(n.dir.join("files"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".new-"))
+            .count()
+    };
+    let until = async |want: usize| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while half() != want {
+            assert!(Instant::now() < end, "{} half files, not {want}", half());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    until(1).await; // written as it comes, not kept in memory
+    // Read what is there first: macOS does not tell njordd of a close with
+    // unread data.
+    until_quiet(&mut p, Duration::from_millis(300)).await;
+    drop(p);
+    until(0).await;
+    assert_eq!(sp.list().len(), 2);
+}
+
+fn punch(lines: usize, c: char) -> Vec<NjeRecord> {
+    let l: Vec<String> = (0..lines)
+        .map(|i| format!("{c} {i:06} {}", "xyz".repeat(i % 20)))
+        .collect();
+    let refs: Vec<&str> = l.iter().map(String::as_str).collect();
+    punch_file("PEER", "OP", "NJTEST", "BOB", &refs)
+}

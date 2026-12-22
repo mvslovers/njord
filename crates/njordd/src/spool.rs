@@ -124,18 +124,15 @@ pub fn describe(records: &[NjeRecord]) -> FileMeta {
         let cards: Vec<Vec<u8>> = ds.records.iter().map(|r| r.data.clone()).collect();
         if netdata::looks_like_netdata(&cards) {
             m.netdata = true;
-            if let Ok(u) = netdata::unpack(&cards) {
+            if m.name.is_none() {
                 // VM: mode, name, type. MVS: data set name qualifiers.
-                let ds = u.dsname();
-                if m.name.is_none() {
-                    match ds.as_slice() {
-                        [_, n, t] => {
-                            m.name = Some(n.clone());
-                            m.ftype = Some(t.clone());
-                        }
-                        parts if !parts.is_empty() => m.name = Some(parts.join(".")),
-                        _ => {}
+                match netdata::dsname_of(&cards).as_slice() {
+                    [_, n, t] => {
+                        m.name = Some(n.clone());
+                        m.ftype = Some(t.clone());
                     }
+                    parts if !parts.is_empty() => m.name = Some(parts.join(".")),
+                    _ => {}
                 }
             }
         }
@@ -176,6 +173,94 @@ fn decode_records(b: &[u8]) -> std::io::Result<Vec<NjeRecord>> {
         i += 4 + l;
     }
     Ok(out)
+}
+
+/// Data records kept to describe a file; NETDATA has its name in the first
+/// few cards.
+const SAMPLE: usize = 64;
+/// Files being written, in the spool directory until they get a number.
+const NEW_PREFIX: &str = ".new-";
+
+/// A file being written piece by piece. It enters the spool only with
+/// [`NewFile::finish`]; dropped before, it is gone.
+pub struct NewFile {
+    spool: Spool,
+    tmp: PathBuf,
+    file: std::io::BufWriter<std::fs::File>,
+    /// All headers and the first data records.
+    sample: Vec<NjeRecord>,
+    sampled: usize,
+    trailer: bool,
+    /// Data records, a spanned one counted once.
+    records: usize,
+    finished: bool,
+}
+
+impl NewFile {
+    /// Append records. Blocking.
+    pub fn append(&mut self, records: &[NjeRecord]) -> std::io::Result<()> {
+        use njord_proto::job::srcb;
+        use std::io::Write;
+        self.file.write_all(&encode_records(records)?)?;
+        for r in records {
+            let data = r.srcb & 0xC0 == 0x80;
+            // 0: a whole record, 8: the first segment of a spanned one.
+            let starts = data && matches!(r.srcb & 0x0C, 0x00 | 0x08);
+            self.records += usize::from(starts);
+            // Data after the trailer is an error the description must show.
+            // A spanned record is not cut in the middle.
+            if !data || self.trailer || self.sampled < SAMPLE || !starts && self.sampled == SAMPLE {
+                self.sample.push(r.clone());
+            }
+            if starts && self.sampled <= SAMPLE {
+                self.sampled += 1;
+            }
+            self.trailer |= r.srcb == srcb::JOB_TRAILER;
+        }
+        Ok(())
+    }
+
+    /// Enter the file into the spool under the next number, durably.
+    /// Blocking.
+    pub fn finish(self, link: &str) -> std::io::Result<FileMeta> {
+        let id = self.spool.reserve()?;
+        self.finish_as(id, link)
+    }
+
+    /// `id` is reserved ([`Spool::reserve`]); freed again on an error.
+    fn finish_as(mut self, id: u32, link: &str) -> std::io::Result<FileMeta> {
+        let mut meta = describe(&self.sample);
+        if meta.error.is_none() {
+            meta.records = self.records;
+        }
+        meta.id = id;
+        meta.link = link.to_string();
+        let res = self.enter(&meta);
+        if res.is_err() {
+            let _ = std::fs::remove_file(self.spool.path(id, "rec"));
+            let _ = std::fs::remove_file(self.spool.path(id, "json"));
+        }
+        res.map(|()| meta)
+    }
+
+    fn enter(&mut self, meta: &FileMeta) -> std::io::Result<()> {
+        use std::io::Write;
+        self.file.flush()?;
+        self.file.get_ref().sync_all()?;
+        std::fs::rename(&self.tmp, self.spool.path(meta.id, "rec"))?;
+        self.finished = true;
+        let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
+        write_synced(&self.spool.path(meta.id, "json"), &json)?;
+        std::fs::File::open(&self.spool.dir)?.sync_all()
+    }
+}
+
+impl Drop for NewFile {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
 }
 
 /// Reads a record file piece by piece, for sending.
@@ -308,17 +393,74 @@ impl Spool {
         }
     }
 
+    /// Take the next free number: its `.json` exists, empty, so that no
+    /// other link or request gets the same.
+    fn reserve(&self) -> std::io::Result<u32> {
+        use std::os::unix::fs::OpenOptionsExt;
+        self.ensure_dir()?;
+        let mut tries = 0;
+        loop {
+            let id = self.next_id()?;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.path(id, "json"))
+            {
+                Ok(_) => return Ok(id),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
+                    tries += 1
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Start a file that is written piece by piece. Blocking.
+    pub fn create(&self) -> std::io::Result<NewFile> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        self.ensure_dir()?;
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!("{NEW_PREFIX}{}-{n}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        Ok(NewFile {
+            spool: self.clone(),
+            tmp,
+            file: std::io::BufWriter::new(file),
+            sample: Vec::new(),
+            sampled: 0,
+            trailer: false,
+            records: 0,
+            finished: false,
+        })
+    }
+
+    /// Remove half-written files and reserved numbers a crash left behind.
+    /// Only at start.
+    pub fn clean(&self) {
+        for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let reserved = name.ends_with(".json") && e.metadata().is_ok_and(|m| m.len() == 0);
+            if name.starts_with(NEW_PREFIX) || reserved {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
     /// Store a received object durably. Blocking; call from a blocking task.
     pub fn store(&self, link: &str, records: &[NjeRecord]) -> std::io::Result<FileMeta> {
-        self.ensure_dir()?;
-        let mut meta = describe(records);
-        meta.link = link.to_string();
-        meta.id = self.next_id()?;
-        write_synced(&self.path(meta.id, "rec"), &encode_records(records)?)?;
-        let json = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::other)?;
-        write_synced(&self.path(meta.id, "json"), &json)?;
-        std::fs::File::open(&self.dir)?.sync_all()?;
-        Ok(meta)
+        let mut f = self.create()?;
+        f.append(records)?;
+        f.finish(link)
     }
 
     /// Queue a file to send on `link`. `build` gets the file's number
@@ -329,39 +471,18 @@ impl Spool {
         link: &str,
         build: impl FnOnce(u32) -> Vec<NjeRecord>,
     ) -> std::io::Result<FileMeta> {
-        use std::os::unix::fs::OpenOptionsExt;
-        self.ensure_dir()?;
-        let mut tries = 0;
-        let id = loop {
-            let id = self.next_id()?;
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(self.path(id, "json"))
-            {
-                Ok(_) => break id,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
-                    tries += 1
-                }
-                Err(e) => return Err(e),
+        let id = self.reserve()?;
+        let written = self.create().and_then(|mut f| {
+            f.append(&build(id))?;
+            Ok(f)
+        });
+        match written {
+            Ok(f) => f.finish_as(id, link),
+            Err(e) => {
+                let _ = std::fs::remove_file(self.path(id, "json"));
+                Err(e)
             }
-        };
-        let records = build(id);
-        let mut meta = describe(&records);
-        meta.id = id;
-        meta.link = link.to_string();
-        let res = (|| {
-            write_synced(&self.path(id, "rec"), &encode_records(&records)?)?;
-            let json = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::other)?;
-            write_synced(&self.path(id, "json"), &json)?;
-            std::fs::File::open(&self.dir)?.sync_all()
-        })();
-        if let Err(e) = res {
-            let _ = self.delete(id);
-            return Err(e);
         }
-        Ok(meta)
     }
 
     /// Write a file's metadata again (after a change). Blocking.
@@ -623,5 +744,82 @@ mod tests {
         assert_eq!(device_name(Some(0x41)), "print"); // RSCS, CMS PRINT
         assert_eq!(device_name(Some(0x80)), "print"); // NJE38
         assert_eq!(device_name(None), "unknown");
+    }
+
+    /// Written in pieces, a file is described as if stored at once, also
+    /// with more data records than the sample keeps; the pieces read back
+    /// are the same records.
+    #[test]
+    fn piecewise_write_and_read() {
+        let dir = std::env::temp_dir().join(format!("njord-pieces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sp = Spool::new(&dir);
+        let mut recs = sample();
+        let data = recs.iter().position(|r| r.srcb & 0xC0 == 0x80).unwrap();
+        let line = recs[data].clone();
+        for _ in 0..500 {
+            recs.insert(data, line.clone());
+        }
+        let mut f = sp.create().unwrap();
+        for c in recs.chunks(7) {
+            f.append(c).unwrap();
+        }
+        let got = f.finish("NODEA").unwrap();
+        let mut want = describe(&recs);
+        assert_eq!(want.records, 502);
+        (want.id, want.link, want.time) = (got.id, got.link.clone(), got.time.clone());
+        assert_eq!(got, want);
+        let mut r = sp.reader(got.id).unwrap();
+        let mut back = Vec::new();
+        loop {
+            let (c, last) = r.chunk(300).unwrap();
+            assert!(!c.is_empty());
+            back.extend(c);
+            if last {
+                break;
+            }
+        }
+        assert_eq!(back, sp.records(got.id).unwrap());
+        assert_eq!(back.len(), recs.len());
+
+        // Not finished: no trace of it. Left by a crash: removed at start.
+        let mut f = sp.create().unwrap();
+        f.append(&recs).unwrap();
+        let left = || {
+            std::fs::read_dir(sp.dir.as_path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(NEW_PREFIX))
+                .count()
+        };
+        assert_eq!(left(), 1);
+        drop(f);
+        assert_eq!(left(), 0);
+        std::mem::forget(sp.create().unwrap());
+        let id = sp.reserve().unwrap();
+        sp.clean();
+        assert_eq!(left(), 0);
+        assert!(!sp.path(id, "json").exists());
+        assert_eq!(sp.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files stored at the same moment (two links) get different numbers.
+    #[test]
+    fn concurrent_stores_get_their_own_numbers() {
+        let dir = std::env::temp_dir().join(format!("njord-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sp = Spool::new(&dir);
+        let mut ids: Vec<u32> = std::thread::scope(|s| {
+            let t: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| sp.store("NODEA", &sample()).unwrap().id))
+                .collect();
+            t.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 8);
+        assert_eq!(sp.list().len(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

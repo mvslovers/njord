@@ -96,8 +96,9 @@ pub enum Event {
         peer_node: String,
     },
     Nmr(Nmr),
-    /// A complete inbound SYSOUT/SYSIN object: all records of the stream,
-    /// raw, from job header to the record before EOF. Not acknowledged
+    /// A complete inbound SYSOUT/SYSIN object: the records of the stream,
+    /// raw, from job header to the record before EOF, without those taken
+    /// before with [`Session::take_received`]. Not acknowledged
     /// yet: the caller stores it and then calls [`Session::file_stored`].
     FileReceived {
         stream_rcb: u8,
@@ -160,7 +161,9 @@ impl State {
 
 #[derive(Debug, Default)]
 struct InboundStream {
+    /// Records not yet taken with [`Session::take_received`].
     records: Vec<NjeRecord>,
+    size: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,6 +449,27 @@ impl Session {
         self.outbound.is_empty() && self.inbound.is_empty() && self.storing.is_empty()
     }
 
+    /// Records received so far on streams that have at least `bytes` of
+    /// them, so that a big file need not stay in memory until its end.
+    pub fn take_received(&mut self, bytes: usize) -> Vec<(u8, Vec<NjeRecord>)> {
+        self.inbound
+            .iter_mut()
+            .filter(|(_, st)| st.size >= bytes)
+            .map(|(rcb, st)| {
+                st.size = 0;
+                (*rcb, std::mem::take(&mut st.records))
+            })
+            .collect()
+    }
+
+    /// End the session because a file coming in cannot be stored: no C0, so
+    /// the sender keeps it.
+    pub fn abort_receive(&mut self) -> Vec<Action> {
+        self.close(CloseReason::Protocol(
+            "received file could not be stored, not acknowledged".into(),
+        ))
+    }
+
     /// The object from `FileReceived` is stored (`ok`): acknowledge it
     /// with C0. If it could not be stored, end the session without C0, so
     /// the sender keeps the file and sends it again later.
@@ -454,9 +478,7 @@ impl Session {
             return Vec::new();
         }
         if !ok {
-            return self.close(CloseReason::Protocol(
-                "received file could not be stored, not acknowledged".into(),
-            ));
+            return self.abort_receive();
         }
         vec![self.send_buffer(
             vec![NjeRecord::control(rcb::COMPLETE, stream_rcb)],
@@ -809,7 +831,10 @@ impl Session {
                         None => out.push(Action::Event(Event::Note(format!(
                             "record for stream X'{stream_rcb:02X}' that was not started, ignored"
                         )))),
-                        Some(st) if !eof => st.records.push(r),
+                        Some(st) if !eof => {
+                            st.size += r.encoded_len();
+                            st.records.push(r);
+                        }
                         Some(_) => {
                             let st = self.inbound.remove(&stream_rcb).unwrap();
                             self.storing.insert(stream_rcb);

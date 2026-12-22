@@ -60,6 +60,15 @@ default 10) after the OPEN. RSCS on DEARN redials at once after NAK 04,
 about five times a second (seen 2026-12-22); the delay keeps that to one
 attempt per interval. NJE38 backs off by itself (5, 10, 20, 40, then 60 s).
 
+## Big files
+
+Sending, receiving and forwarding read and write the spool in pieces, so
+memory does not grow with the file: 57 MB over three nodes (send, forward,
+receive) kept each njordd under 8 MB (2026-12-22). `njord sendfile` hands
+the whole file to njordd in one request, at most 64 MB, and njordd holds it
+in memory while it queues it. A file still coming in is `.new-…` in the
+spool directory; leftovers of a crash are removed at start.
+
 ## Several files at once
 
 `streams = N` on a link (1 to 7, default 1) sends up to N files at the same

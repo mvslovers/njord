@@ -150,8 +150,29 @@ fn control(d: &[u8]) -> Result<Control> {
 /// Split the card records into control and data records. The stream ends
 /// at INMR06; anything after it (zero padding of the last card) is ignored.
 pub fn parse(cards: &[Vec<u8>]) -> Result<Vec<Item>> {
-    let stream: Vec<u8> = cards.iter().flatten().copied().collect();
     let mut out = Vec::new();
+    parse_into(cards, &mut out)?;
+    Ok(out)
+}
+
+/// The data set name parts, also when only the first cards are given.
+pub fn dsname_of(cards: &[Vec<u8>]) -> Vec<String> {
+    let mut items = Vec::new();
+    // Cut off in the middle: what was parsed so far is enough.
+    let _ = parse_into(cards, &mut items);
+    let controls = items
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Control(c) => Some(c),
+            Item::Data(_) => None,
+        })
+        .collect();
+    let records = Vec::new();
+    Unpacked { controls, records }.dsname()
+}
+
+fn parse_into(cards: &[Vec<u8>], out: &mut Vec<Item>) -> Result<()> {
+    let stream: Vec<u8> = cards.iter().flatten().copied().collect();
     let mut i = 0;
     let mut cur: Option<(bool, Vec<u8>)> = None;
     while i < stream.len() {
@@ -193,7 +214,7 @@ pub fn parse(cards: &[Vec<u8>]) -> Result<Vec<Item>> {
                 let end = c.name == "INMR06";
                 out.push(Item::Control(c));
                 if end {
-                    return Ok(out);
+                    return Ok(());
                 }
             } else {
                 out.push(Item::Data(buf));
