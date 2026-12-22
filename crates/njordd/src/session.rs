@@ -67,6 +67,12 @@ pub enum CloseReason {
     Protocol(String),
 }
 
+/// Room for DLE ETB in the agreed buffer size. TCPNJE does not carry the two
+/// bytes, but a BSC partner's line adds them before its program reads the
+/// block: NJE38 reads the agreed 1012 bytes, misses the ETB of a full block,
+/// refuses it and never gets it again (DRNMIG3A, 2026-12-22).
+const LINE_TRAILER: usize = 2;
+
 impl std::fmt::Display for CloseReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -365,7 +371,7 @@ impl Session {
         let mut records = std::mem::take(&mut ob.records);
         records.push(njord_proto::sendfile::eof_for(ob.stream_rcb));
         ob.phase = OutPhase::Sent;
-        let limit = self.agreed_buffer as usize;
+        let limit = (self.agreed_buffer as usize).saturating_sub(LINE_TRAILER);
         let mut out = Vec::new();
         let mut cur: Vec<NjeRecord> = Vec::new();
         // DLE STX BCB FCS(2) … EOB: 6 bytes around the records.
@@ -638,10 +644,27 @@ impl Session {
         let mut out = Vec::new();
         if let Some(seq) = b.sequence() {
             if let Some(last) = self.in_seq {
-                if seq != (last + 1) & 0x0F {
+                let expected = (last + 1) & 0x0F;
+                if seq == last {
+                    // Spec: discard a duplicate `[Z p.148]`.
                     out.push(Action::Event(Event::Note(format!(
-                        "BCB sequence {seq} after {last}"
+                        "BCB sequence {seq} again, duplicate dropped"
                     ))));
+                    return out;
+                }
+                if seq != expected {
+                    // Buffers are lost. Tell the peer and end the
+                    // connection `[Z p.148]`: a file in flight would be
+                    // stored with a hole.
+                    out.push(self.send_buffer(
+                        vec![NjeRecord::control(rcb::BCB_ERROR, 0x80 | expected)],
+                        false,
+                        now,
+                    ));
+                    out.extend(self.close(CloseReason::Protocol(format!(
+                        "lost buffers: BCB sequence {seq} after {last}"
+                    ))));
+                    return out;
                 }
             }
             self.in_seq = Some(seq);
@@ -756,6 +779,16 @@ impl Session {
                             }));
                         }
                     }
+                }
+                Some(RecordType::BcbError { expected }) => {
+                    // The peer lost buffers of ours and drops what follows.
+                    // Going on would let it acknowledge a file with a hole
+                    // (NJE38, 2026-12-22); the file is sent again after the
+                    // next signon.
+                    out.extend(self.close(CloseReason::Protocol(format!(
+                        "partner lost buffers: it expected BCB X'{expected:02X}'"
+                    ))));
+                    return out;
                 }
                 other => out.push(Action::Event(Event::Note(format!(
                     "ignored record RCB X'{:02X}' SRCB X'{:02X}' ({other:?})",
@@ -972,13 +1005,13 @@ mod tests {
         let grant = s.on_data(&sends(&offer), now);
         let data = c.on_data(&sends(&grant), now);
         assert!(events(&data).contains(&Event::StreamGranted(0x99)));
-        // Every buffer within 1012 bytes.
+        // Every buffer within 1012 bytes, DLE ETB included.
         let mut dec = Decoder::new();
         dec.feed(&sends(&data));
         let mut nbuf = 0;
         while let Some(b) = dec.next_block().unwrap() {
             for r in &b.records {
-                assert!(r.data.len() <= 1012, "buffer of {}", r.data.len());
+                assert!(r.data.len() <= 1010, "buffer of {}", r.data.len());
                 nbuf += 1;
             }
         }
@@ -993,6 +1026,36 @@ mod tests {
         let done = c.on_data(&sends(&c0), now);
         assert_eq!(events(&done), vec![Event::StreamComplete(0x99)]);
         assert!(!c.is_sending());
+    }
+
+    /// Full buffers leave room for DLE ETB: 1010 of the agreed 1012 bytes,
+    /// for every record length.
+    #[test]
+    fn full_buffers_leave_room_for_etb() {
+        let mut fullest = 0;
+        for len in 1..=255usize {
+            let now = Instant::now();
+            let mut c = Session::new(cfg("DRNMIG9A", "DRNMIG9B"), State::Connected, now);
+            let data: Vec<u8> = (0..len).map(|i| i as u8 | 0x81).collect();
+            c.outbound = Some(OutboundStream {
+                stream_rcb: 0x99,
+                phase: OutPhase::Offered,
+                records: vec![NjeRecord::compressed(0x99, 0x80, &data); 1500 / len + 40],
+            });
+            let mut dec = Decoder::new();
+            dec.feed(&sends(&c.send_object(now)));
+            while let Some(b) = dec.next_block().unwrap() {
+                for r in &b.records {
+                    assert!(
+                        r.data.len() <= 1010,
+                        "len {len}: buffer of {}",
+                        r.data.len()
+                    );
+                    fullest = fullest.max(r.data.len());
+                }
+            }
+        }
+        assert_eq!(fullest, 1010);
     }
 
     /// B0 instead of A0 ends the offer; the caller keeps the file.
@@ -1079,13 +1142,13 @@ mod tests {
         assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
         c.offer_file(0x99, sample_file(3), now).unwrap();
         let held = NjeBuffer::new(
-            0x8F,
+            0x81,
             [0x8F, 0xCE],
             vec![NjeRecord::control(rcb::PERMISSION, 0x99)],
         );
         let a = c.on_data(&Block::single(held.encode()).encode(), now);
         assert_eq!(sends(&a), Vec::<u8>::new(), "nothing sent while held");
-        let free = NjeBuffer::new(0x80, FCS_ALL_ENABLED, Vec::new());
+        let free = NjeBuffer::new(0x82, FCS_ALL_ENABLED, Vec::new());
         let a = c.on_data(&Block::single(free.encode()).encode(), now);
         assert!(!sends(&a).is_empty(), "sent once released");
     }
@@ -1114,7 +1177,47 @@ mod tests {
         assert_eq!(notes(&mut c, 0xA6), 0);
         assert_eq!(notes(&mut c, 0x86), 0, "in sequence after the reset");
         assert_eq!(notes(&mut c, 0x87), 0);
-        assert_eq!(notes(&mut c, 0x8A), 1, "a real gap is still noted");
+        assert_eq!(notes(&mut c, 0x87), 1, "a duplicate is dropped");
+        assert!(c.is_connected());
+        // A real gap: E0 with the expected count, then the connection ends.
+        let b = NjeBuffer::new(0x8A, FCS_ALL_ENABLED, Vec::new());
+        let a = c.on_data(&Block::single(b.encode()).encode(), now);
+        let sent = sends(&a);
+        assert!(sent.windows(2).any(|w| w == [0xE0, 0x88]), "{sent:02X?}");
+        assert!(matches!(
+            a.last(),
+            Some(Action::Close(CloseReason::Protocol(_)))
+        ));
+    }
+
+    /// `E0` from the partner: buffers of ours are lost, the connection ends
+    /// and nothing counts as sent (NJE38 on DRNMIG3A, 2026-12-22: `E0 8F`).
+    #[test]
+    fn bcb_error_from_partner_ends_the_session() {
+        let now = Instant::now();
+        let (mut c, a) = Session::client(
+            cfg("DRNMIG9A", "DRNMIG9B"),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            now,
+        );
+        let mut s = Session::new(cfg("DRNMIG9B", "DRNMIG9A"), State::Closed, now);
+        assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
+        // C0 in the same buffer after E0 must not count.
+        let b = NjeBuffer::new(
+            0x81,
+            FCS_ALL_ENABLED,
+            vec![
+                NjeRecord::control(rcb::BCB_ERROR, 0x8F),
+                NjeRecord::control(rcb::COMPLETE, 0x99),
+            ],
+        );
+        let a = c.on_data(&Block::single(b.encode()).encode(), now);
+        assert!(events(&a).is_empty());
+        assert!(matches!(
+            a.last(),
+            Some(Action::Close(CloseReason::Protocol(_)))
+        ));
     }
 
     #[test]

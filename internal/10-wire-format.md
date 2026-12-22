@@ -162,6 +162,12 @@ and send it as observed.
 
 - Buffer size: minimum 300, maximum 32K `[Z p.147]`. Negotiated in signon
   (`NCCIBFSZ`); RSCS and NJE38 both offer **1012** (`X'03F4'`) `[cap-b]`.
+- The agreed size includes the DLE ETB of the BSC line, which TCPNJE does
+  not carry: a block may have at most **agreed - 2** bytes on the wire.
+  NJE38 reads exactly the agreed size (`CCWC` in DMTXJE) and looks for the
+  ETB in it. A block of 1012 bytes was refused and lost, 1011 and less
+  arrived (DRNMIG3A, 2026-12-22). Largest block seen from partners: 1009
+  (NJE38), 992 (RSCS).
 - Header records (NJH, DSH, NJT) must each be first in their buffer, and in
   separate buffers unless NCCIPACK was agreed `[Z p.147]`.
 - Records of different streams must not share a buffer unless NCCIMRCB was
@@ -182,6 +188,11 @@ and send it as observed.
 - Both counters start at 0 after line initialisation `[Z p.148]`.
 - Wrong count → send RCB `E0` (sequence error) and the peer terminates the
   connection; duplicate → resend last buffer, discard duplicate `[Z p.148]`.
+- NJE38 answers a gap with `E0` + expected BCB, drops every block until the
+  count matches again (16 blocks for one lost) and still acknowledges the
+  file with `C0` (2026-12-22). So njord ends the connection on `E0` and
+  sends the file again after the next signon; on a gap in what it receives
+  it sends `E0` and ends the connection.
 - Observed: each side numbers its own buffers `80, 81, 82 …` from signon on,
   strictly +1 mod 16 in every session of both captures; **no
   acknowledgement buffers** in between `[cap-a, cap-b]`. Signon I/J carry BCB
