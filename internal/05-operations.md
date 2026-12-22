@@ -60,6 +60,13 @@ default 10) after the OPEN. RSCS on DEARN redials at once after NAK 04,
 about five times a second (seen 2026-12-22); the delay keeps that to one
 attempt per interval. NJE38 backs off by itself (5, 10, 20, 40, then 60 s).
 
+## Several files at once
+
+`streams = N` on a link (1 to 7, default 1) sends up to N files at the same
+time, so a small file does not wait for a big one. Only for partners that
+take several streams; NJE38 has one. Incoming streams are always accepted
+on any number.
+
 ## Spool
 
 - A directory, e.g. `/var/spool/njord`, one file per spool entry plus

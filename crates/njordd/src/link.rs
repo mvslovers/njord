@@ -80,10 +80,27 @@ const OUTBOX_POLL: Duration = Duration::from_secs(60);
 /// How long a file the partner refused (B0) waits before the next offer.
 const REFUSED_WAIT: Duration = Duration::from_secs(300);
 
-/// The file a session is sending, and the files refused lately.
+/// File data is read from the spool in pieces of about this size.
+const READ_CHUNK: usize = 32 * 1024;
+/// Socket send buffer: what lies there can no longer be held by the partner
+/// and delays messages, so not the megabytes the kernel would take.
+const SEND_BUFFER: usize = 64 * 1024;
+/// With this much unsent, no more messages are taken for the link.
+const UNSENT_MAX: usize = 256 * 1024;
+/// How long the last bytes (signoff) may take before we hang up.
+const FLUSH_TIME: Duration = Duration::from_secs(5);
+
+/// A file being sent.
+struct Outgoing {
+    meta: crate::spool::FileMeta,
+    /// None only while a piece is read.
+    reader: Option<crate::spool::RecordReader>,
+}
+
+/// The files a session is sending, by stream RCB, and those refused lately.
 #[derive(Default)]
 struct Sending {
-    current: Option<crate::spool::FileMeta>,
+    current: std::collections::BTreeMap<u8, Outgoing>,
     refused: std::collections::HashMap<u32, Instant>,
 }
 
@@ -244,6 +261,9 @@ fn v4(ip: IpAddr) -> Ipv4Addr {
 
 fn tune(stream: &TcpStream, link: &Link) {
     let _ = stream.set_nodelay(true);
+    if let Err(e) = socket2::SockRef::from(stream).set_send_buffer_size(SEND_BUFFER) {
+        warn!(link = %link.name, "cannot set the send buffer size: {e}");
+    }
     if let Some(d) = link.keepalive() {
         let ka = socket2::TcpKeepalive::new()
             .with_time(d)
@@ -350,8 +370,11 @@ async fn drive(
     let mut buf = vec![0u8; 16384];
     let mut stopping = false;
     let mut draining = false;
-    // A file offered in an earlier session is offered again from the start.
-    sending.current = None;
+    // Files offered in an earlier session are offered again from the start.
+    sending.current.clear();
+    let (mut rd, mut wr) = stream.split();
+    // Bytes the line has not taken yet.
+    let mut unsent: Vec<u8> = Vec::new();
     let mut poll = tokio::time::interval(OUTBOX_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -360,17 +383,17 @@ async fn drive(
         for a in actions.drain(..) {
             match a {
                 Action::Event(Event::StreamComplete(r))
-                    if sending.current.is_some() && !s.is_sending() =>
+                    if sending.current.contains_key(&r) && !s.is_sending(r) =>
                 {
                     handle_event(ctx, Event::StreamComplete(r)).await;
-                    let meta = sending.current.take().expect("checked");
-                    file_sent(ctx, meta).await;
+                    let done = sending.current.remove(&r).expect("checked");
+                    file_sent(ctx, done.meta).await;
                     look = true;
                 }
                 Action::Event(Event::StreamRefused { stream_rcb, reason })
-                    if sending.current.is_some() && !s.is_sending() =>
+                    if sending.current.contains_key(&stream_rcb) && !s.is_sending(stream_rcb) =>
                 {
-                    let meta = sending.current.take().expect("checked");
+                    let meta = sending.current.remove(&stream_rcb).expect("checked").meta;
                     warn!(
                         link = %ctx.link.name,
                         id = meta.id,
@@ -378,10 +401,11 @@ async fn drive(
                         "file refused by the partner (B0), offered again in {} s",
                         REFUSED_WAIT.as_secs()
                     );
-                    let _ = stream_rcb;
                     sending
                         .refused
                         .insert(meta.id, Instant::now() + REFUSED_WAIT);
+                    // The stream is free for another file.
+                    look = true;
                 }
                 Action::Event(Event::FileReceived {
                     stream_rcb,
@@ -394,9 +418,7 @@ async fn drive(
                     if let Some(t) = &mut ctx.trace {
                         t.data('>', &bytes);
                     }
-                    if let Err(e) = stream.write_all(&bytes).await {
-                        return (Down::Io(e.to_string()), was_up);
-                    }
+                    unsent.extend_from_slice(&bytes);
                 }
                 Action::Event(e) => {
                     if matches!(e, Event::Up { .. }) {
@@ -407,8 +429,8 @@ async fn drive(
                     handle_event(ctx, e).await;
                 }
                 Action::Close(r) => {
-                    let _ = stream.flush().await;
-                    let _ = stream.shutdown().await;
+                    let _ = timeout(FLUSH_TIME, wr.write_all(&unsent)).await;
+                    let _ = wr.shutdown().await;
                     return (Down::Session(r), was_up);
                 }
             }
@@ -420,16 +442,42 @@ async fn drive(
             actions = follow;
             continue;
         }
-        if draining && !stopping && (!was_up || (sending.current.is_none() && s.is_idle())) {
+        if draining && !stopping && (!was_up || (sending.current.is_empty() && s.is_idle())) {
             info!(link = %ctx.link.name, "link drained, signing off");
             ctx.status.set_mode(&ctx.link.name, Mode::Stopped);
             stopping = true;
             actions = s.stop(std::time::Instant::now());
             continue;
         }
+        // File data goes out one buffer at a time, once the line took the
+        // last one: a hold (FCS) or a message from the partner, and our own
+        // messages, get in between.
+        if unsent.is_empty() && !stopping {
+            if let Some(rcb) = s.wants() {
+                if let Err(e) = supply(sending, &mut s, rcb).await {
+                    let id = sending.current.get(&rcb).map(|o| o.meta.id);
+                    warn!(link = %ctx.link.name, id, "queued file unreadable, signing off: {e}");
+                    if let Some(id) = id {
+                        sending.refused.insert(id, Instant::now() + REFUSED_WAIT);
+                    }
+                    actions = s.stop(std::time::Instant::now());
+                    continue;
+                }
+            }
+            if let Some(a) = s.next_buffer(std::time::Instant::now()) {
+                actions = vec![a];
+                continue;
+            }
+        }
         let deadline = s.deadline().map(Instant::from_std);
         tokio::select! {
-            r = stream.read(&mut buf) => match r {
+            r = wr.write(&unsent), if !unsent.is_empty() => match r {
+                Ok(n) => {
+                    unsent.drain(..n);
+                }
+                Err(e) => return (Down::Io(e.to_string()), was_up),
+            },
+            r = rd.read(&mut buf) => match r {
                 Ok(0) => return (Down::PeerClosed, was_up),
                 Ok(n) => {
                     if let Some(t) = &mut ctx.trace {
@@ -480,7 +528,7 @@ async fn drive(
                     }
                 }
             }
-            Some(n) = ctx.outbound.recv() => {
+            Some(n) = ctx.outbound.recv(), if unsent.len() < UNSENT_MAX => {
                 match s.send_nmr(&n, std::time::Instant::now()) {
                     Some(a) => actions = a,
                     None => info!(link = %ctx.link.name, to = %n.to_node(), "link not signed on, NMR dropped"),
@@ -491,7 +539,7 @@ async fn drive(
                     // Spec: link found connected → NAK 02, and our session
                     // is assumed dead and terminated. `[Z p.209]`
                     refuse(inb, control::reason::LINK_ACTIVE, &ctx.link.name).await;
-                    let _ = stream.shutdown().await;
+                    let _ = wr.shutdown().await;
                     return (Down::Session(CloseReason::Protocol("peer reconnected while link was up (NAK 02)".into())), was_up);
                 }
                 refuse(inb, control::reason::ACTIVE_OPEN, &ctx.link.name).await;
@@ -545,58 +593,98 @@ async fn handle_event(ctx: &mut Ctx, e: Event) {
     }
 }
 
-/// Offer the oldest queued file for this link, if the session is free.
-async fn offer_next(ctx: &mut Ctx, sending: &mut Sending, s: &mut Session) -> Vec<Action> {
-    if !s.is_connected() || s.is_sending() || sending.current.is_some() {
-        return Vec::new();
-    }
-    let Some(dir) = ctx.node.spool_dir.clone() else {
-        return Vec::new();
+/// Read the next piece of the file on `rcb` into the session.
+async fn supply(sending: &mut Sending, s: &mut Session, rcb: u8) -> std::io::Result<()> {
+    let reader = sending.current.get_mut(&rcb).and_then(|o| o.reader.take());
+    let Some(mut reader) = reader else {
+        return Err(std::io::Error::other("no open file for the stream"));
     };
+    let (reader, chunk) = tokio::task::spawn_blocking(move || {
+        let c = reader.chunk(READ_CHUNK);
+        (reader, c)
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    let (records, last) = chunk?;
+    if let Some(o) = sending.current.get_mut(&rcb) {
+        o.reader = Some(reader);
+    }
+    s.supply(rcb, records, last);
+    Ok(())
+}
+
+/// Offer the oldest queued files for this link on its free streams.
+async fn offer_next(ctx: &mut Ctx, sending: &mut Sending, s: &mut Session) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let Some(dir) = ctx.node.spool_dir.clone() else {
+        return actions;
+    };
+    let free = usize::from(ctx.link.streams).saturating_sub(sending.current.len());
+    if !s.is_connected() || free == 0 {
+        return actions;
+    }
     let now = Instant::now();
     sending.refused.retain(|_, until| *until > now);
-    let skip: Vec<u32> = sending.refused.keys().copied().collect();
+    let skip: Vec<u32> = sending
+        .refused
+        .keys()
+        .copied()
+        .chain(sending.current.values().map(|o| o.meta.id))
+        .collect();
     let link = ctx.link.name.clone();
     let next = tokio::task::spawn_blocking(move || {
         let ob = crate::spool::Spool::outbox(&dir);
-        let meta = ob
-            .list()
+        ob.list()
             .into_iter()
-            .find(|m| m.link == link && !skip.contains(&m.id))?;
-        let records = ob.records(meta.id);
-        Some((meta, records))
+            .filter(|m| m.link == link && !skip.contains(&m.id))
+            .take(free)
+            .map(|m| {
+                let r = ob.reader(m.id);
+                (m, r)
+            })
+            .collect::<Vec<_>>()
     })
     .await
-    .ok()
-    .flatten();
-    let Some((meta, records)) = next else {
-        return Vec::new();
-    };
-    let records = match records {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(link = %ctx.link.name, id = meta.id, "queued file unreadable, skipped: {e}");
-            sending.refused.insert(meta.id, now + REFUSED_WAIT);
-            return Vec::new();
-        }
-    };
-    match s.offer_file(
-        njord_proto::sendfile::STREAM,
-        records,
-        std::time::Instant::now(),
-    ) {
-        Some(a) => {
-            info!(
-                link = %ctx.link.name,
-                id = meta.id,
-                to = format!("{}({})", meta.to_node, meta.to_user),
-                "offering file"
-            );
-            sending.current = Some(meta);
-            a
-        }
-        None => Vec::new(),
+    .unwrap_or_default();
+    for (meta, reader) in next {
+        let reader = match reader {
+            Ok(r) if r.rcb().is_some() => r,
+            r => {
+                let e = r.err().map_or("no records".into(), |e| e.to_string());
+                warn!(link = %ctx.link.name, id = meta.id, "queued file unreadable, skipped: {e}");
+                sending.refused.insert(meta.id, now + REFUSED_WAIT);
+                continue;
+            }
+        };
+        // The first free stream of the file's kind (SYSOUT 99, A9 … F9;
+        // SYSIN 98 …).
+        let kind = reader.rcb().expect("checked") & 0x0F;
+        let Some(rcb) = (1..=ctx.link.streams)
+            .map(|n| 0x80 | (n << 4) | kind)
+            .find(|r| !s.is_sending(*r) && !sending.current.contains_key(r))
+        else {
+            break;
+        };
+        let Some(a) = s.offer(rcb, std::time::Instant::now()) else {
+            break;
+        };
+        info!(
+            link = %ctx.link.name,
+            id = meta.id,
+            to = format!("{}({})", meta.to_node, meta.to_user),
+            stream = format!("{rcb:02X}"),
+            "offering file"
+        );
+        sending.current.insert(
+            rcb,
+            Outgoing {
+                meta,
+                reader: Some(reader),
+            },
+        );
+        actions.extend(a);
     }
+    actions
 }
 
 /// The partner completed a file (C0): it has it, drop our copy.

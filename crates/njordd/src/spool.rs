@@ -178,6 +178,53 @@ fn decode_records(b: &[u8]) -> std::io::Result<Vec<NjeRecord>> {
     Ok(out)
 }
 
+/// Reads a record file piece by piece, for sending.
+pub struct RecordReader {
+    file: std::io::BufReader<std::fs::File>,
+    /// The next record, read ahead to know the last one.
+    next: Option<NjeRecord>,
+}
+
+impl RecordReader {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut r = RecordReader { file, next: None };
+        r.next = r.read()?;
+        Ok(r)
+    }
+
+    fn read(&mut self) -> std::io::Result<Option<NjeRecord>> {
+        use std::io::{BufRead, Read};
+        if self.file.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        let mut head = [0u8; 4];
+        self.file.read_exact(&mut head)?;
+        let mut d = vec![0u8; u16::from_be_bytes([head[2], head[3]]) as usize];
+        self.file.read_exact(&mut d)?;
+        Ok(Some(NjeRecord::compressed(head[0], head[1], &d)))
+    }
+
+    /// RCB of the next record.
+    pub fn rcb(&self) -> Option<u8> {
+        self.next.as_ref().map(|r| r.rcb)
+    }
+
+    /// Records of about `bytes`, and whether they are the last ones.
+    /// Blocking.
+    pub fn chunk(&mut self, bytes: usize) -> std::io::Result<(Vec<NjeRecord>, bool)> {
+        let mut out = Vec::new();
+        let mut size = 0;
+        while size < bytes {
+            let Some(r) = self.next.take() else { break };
+            size += r.encoded_len();
+            out.push(r);
+            self.next = self.read()?;
+        }
+        Ok((out, self.next.is_none()))
+    }
+}
+
 fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("tmp");
@@ -348,6 +395,11 @@ impl Spool {
 
     pub fn records(&self, id: u32) -> std::io::Result<Vec<NjeRecord>> {
         decode_records(&std::fs::read(self.path(id, "rec"))?)
+    }
+
+    /// Open a file's records to read them piece by piece. Blocking.
+    pub fn reader(&self, id: u32) -> std::io::Result<RecordReader> {
+        RecordReader::open(&self.path(id, "rec"))
     }
 
     pub fn delete(&self, id: u32) -> std::io::Result<()> {

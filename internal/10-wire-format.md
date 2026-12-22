@@ -548,11 +548,16 @@ byte for byte; the headers match except for the fields listed below.
   header, data set header, the cards (`99 80`, `50` + 80 bytes each), job
   trailer, EOF `99 80 00`; the partner completes with `C0 99`. Records are
   packed into buffers up to the agreed size, one stream per buffer
-  `[Z p.151]`. If the partner's FCS holds the stream (or has wait-a-bit)
-  when A0 arrives, the records wait for a later FCS that releases it; once
-  started, all buffers go out in one burst, so a hold sent during the
-  transfer is not honoured [unverified: no capture holds a stream]. One
-  file at a time per link.
+  `[Z p.151]`. They go out one buffer at a time, each only when the socket
+  took the last one, so a hold in the partner's FCS (stream bit or
+  wait-a-bit) stops the file within what the socket buffers hold (64 KB
+  asked for), and messages get in between. With `streams` over 1 the
+  streams (`99`, `A9` … `F9`) take turns. `B0` during the transfer
+  (receiver cancel) ends it. No partner has held a stream in any trace so
+  far; the code follows the spec and is tested with a scripted partner.
+- NJE38 has one SYSOUT stream each way (`99`, fixed in DMTXJE), and it
+  clears the stream's FCS bit when its receive buffers run out
+  (`XC $FCSOUT,TCTFCS`). It stops all its own output when we clear any bit.
 - **NETDATA**, as RSCS builds it `[cap]`:
   - INMR01: `0042` LRECL 80 (2 bytes), `1011`/`1012` from node/user,
     `1001`/`1002` to node/user, `1024` send time in UTC

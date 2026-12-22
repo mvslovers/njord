@@ -105,7 +105,7 @@ pub enum Event {
     },
     /// The partner granted (A0), completed (C0) or refused (B0, with its
     /// reason bytes) one of our outbound streams. After `StreamComplete`
-    /// of a file offered with [`Session::offer_file`] the partner has it.
+    /// of a file offered with [`Session::offer`] the partner has it.
     StreamGranted(u8),
     StreamComplete(u8),
     StreamRefused {
@@ -167,18 +167,21 @@ struct InboundStream {
 enum OutPhase {
     /// Request (90) sent, waiting for A0 or B0.
     Offered,
-    /// Granted, but the partner's FCS holds the stream.
-    Held,
+    /// Granted: records go out buffer by buffer, as the partner's FCS
+    /// allows.
+    Open,
     /// All records and EOF sent, waiting for C0.
     Sent,
 }
 
 #[derive(Debug)]
 struct OutboundStream {
-    stream_rcb: u8,
     phase: OutPhase,
-    /// Records of the object, without EOF; emptied once sent.
-    records: Vec<NjeRecord>,
+    /// Records supplied and not yet sent, with their encoded length.
+    queue: std::collections::VecDeque<NjeRecord>,
+    queued: usize,
+    /// The queue ends with EOF, nothing more is supplied.
+    last: bool,
 }
 
 pub struct Session {
@@ -192,8 +195,10 @@ pub struct Session {
     inbound: std::collections::BTreeMap<u8, InboundStream>,
     /// Streams received in full, waiting for the store before C0.
     storing: std::collections::BTreeSet<u8>,
-    /// The one object we are sending, if any.
-    outbound: Option<OutboundStream>,
+    /// The objects we are sending, by stream RCB.
+    outbound: std::collections::BTreeMap<u8, OutboundStream>,
+    /// The stream that sent the last buffer; the next one has its turn.
+    last_out: u8,
     /// The partner's latest FCS.
     peer_fcs: [u8; 2],
     /// Buffer size agreed in signon.
@@ -219,7 +224,8 @@ impl Session {
             last_send: now,
             inbound: Default::default(),
             storing: Default::default(),
-            outbound: None,
+            outbound: Default::default(),
+            last_out: 0,
             draining: false,
             peer_fcs: FCS_ALL_ENABLED,
             agreed_buffer,
@@ -321,24 +327,25 @@ impl Session {
             .then(|| vec![self.send_buffer(records, false, now)])
     }
 
-    /// Offer an object (records from job header to job trailer, without
-    /// EOF) on `stream_rcb`: sends the request (90); on A0 the records
-    /// follow, then EOF, and C0 completes it ([`Event::StreamComplete`]).
-    /// None if not signed on or an object is already being sent.
-    pub fn offer_file(
-        &mut self,
-        stream_rcb: u8,
-        records: Vec<NjeRecord>,
-        now: Instant,
-    ) -> Option<Vec<Action>> {
-        if !self.is_connected() || self.outbound.is_some() {
+    /// Offer an object on `stream_rcb` with the request (90). After A0 its
+    /// records are fetched as they are needed: [`Session::wants`] names a
+    /// stream to [`Session::supply`], [`Session::next_buffer`] gives one
+    /// buffer at a time. C0 completes the object
+    /// ([`Event::StreamComplete`]). None if not signed on or the stream is
+    /// in use.
+    pub fn offer(&mut self, stream_rcb: u8, now: Instant) -> Option<Vec<Action>> {
+        if !self.is_connected() || self.outbound.contains_key(&stream_rcb) {
             return None;
         }
-        self.outbound = Some(OutboundStream {
+        self.outbound.insert(
             stream_rcb,
-            phase: OutPhase::Offered,
-            records,
-        });
+            OutboundStream {
+                phase: OutPhase::Offered,
+                queue: Default::default(),
+                queued: 0,
+                last: false,
+            },
+        );
         Some(vec![self.send_buffer(
             vec![NjeRecord::control(rcb::REQUEST_INIT, stream_rcb)],
             false,
@@ -346,9 +353,86 @@ impl Session {
         )])
     }
 
-    /// True while an offered object is not yet completed or refused.
-    pub fn is_sending(&self) -> bool {
-        self.outbound.is_some()
+    /// Most bytes one buffer may have.
+    fn buffer_limit(&self) -> usize {
+        (self.agreed_buffer as usize).saturating_sub(LINE_TRAILER)
+    }
+
+    /// A granted stream that has less than one buffer of records left. Not
+    /// one the partner holds: it takes no memory while it waits.
+    pub fn wants(&self) -> Option<u8> {
+        let limit = self.buffer_limit();
+        self.outbound
+            .iter()
+            .find(|(rcb, o)| {
+                o.phase == OutPhase::Open
+                    && !o.last
+                    && o.queued < limit
+                    && fcs_allows(self.peer_fcs, **rcb)
+            })
+            .map(|(rcb, _)| *rcb)
+    }
+
+    /// The next records of the object on `stream_rcb` (job header to job
+    /// trailer), `last` with the final ones; EOF is added. The records may
+    /// come from another stream number (a forwarded file).
+    pub fn supply(&mut self, stream_rcb: u8, records: Vec<NjeRecord>, last: bool) {
+        let Some(o) = self.outbound.get_mut(&stream_rcb) else {
+            return;
+        };
+        let eof = last.then(|| njord_proto::sendfile::eof_for(stream_rcb));
+        for mut r in records.into_iter().chain(eof) {
+            r.rcb = stream_rcb;
+            o.queued += r.encoded_len();
+            o.queue.push_back(r);
+        }
+        o.last |= last;
+    }
+
+    /// One buffer of file data, if a stream has one ready and the partner
+    /// does not hold it. The streams take turns; a buffer has records of one
+    /// stream only `[Z p.151]`. Call it again only once the line took the
+    /// buffer, so that a hold and messages get through in between.
+    pub fn next_buffer(&mut self, now: Instant) -> Option<Action> {
+        if !self.is_connected() {
+            return None;
+        }
+        let limit = self.buffer_limit();
+        let fcs = self.peer_fcs;
+        let ready = |(rcb, o): (&u8, &OutboundStream)| {
+            (o.phase == OutPhase::Open && (o.last || o.queued >= limit) && fcs_allows(fcs, *rcb))
+                .then_some(*rcb)
+        };
+        let turn = self.last_out;
+        let stream_rcb = self
+            .outbound
+            .range(turn.saturating_add(1)..)
+            .find_map(ready)
+            .or_else(|| self.outbound.range(..=turn).find_map(ready))?;
+        self.last_out = stream_rcb;
+        let o = self.outbound.get_mut(&stream_rcb).expect("just found");
+        let mut records = Vec::new();
+        // DLE STX BCB FCS(2) … EOB: 6 bytes around the records.
+        let mut size = 6;
+        while let Some(r) = o.queue.front() {
+            let n = r.encoded_len();
+            if !records.is_empty() && size + n > limit {
+                break;
+            }
+            size += n;
+            o.queued -= n;
+            records.push(o.queue.pop_front().expect("just seen"));
+        }
+        if o.last && o.queue.is_empty() {
+            o.phase = OutPhase::Sent;
+        }
+        Some(self.send_buffer(records, false, now))
+    }
+
+    /// True while the object offered on `stream_rcb` is not yet completed
+    /// or refused.
+    pub fn is_sending(&self, stream_rcb: u8) -> bool {
+        self.outbound.contains_key(&stream_rcb)
     }
 
     /// Refuse new stream offers (B0) while draining; streams in flight go
@@ -359,36 +443,7 @@ impl Session {
 
     /// No stream in flight either way.
     pub fn is_idle(&self) -> bool {
-        self.outbound.is_none() && self.inbound.is_empty() && self.storing.is_empty()
-    }
-
-    /// Send the granted object: records packed into buffers of at most the
-    /// agreed size (one stream per buffer `[Z p.151]`), then EOF.
-    fn send_object(&mut self, now: Instant) -> Vec<Action> {
-        let Some(ob) = self.outbound.as_mut() else {
-            return Vec::new();
-        };
-        let mut records = std::mem::take(&mut ob.records);
-        records.push(njord_proto::sendfile::eof_for(ob.stream_rcb));
-        ob.phase = OutPhase::Sent;
-        let limit = (self.agreed_buffer as usize).saturating_sub(LINE_TRAILER);
-        let mut out = Vec::new();
-        let mut cur: Vec<NjeRecord> = Vec::new();
-        // DLE STX BCB FCS(2) … EOB: 6 bytes around the records.
-        let mut size = 6;
-        for r in records {
-            let n = r.encoded_len();
-            if !cur.is_empty() && size + n > limit {
-                out.push(self.send_buffer(std::mem::take(&mut cur), false, now));
-                size = 6;
-            }
-            size += n;
-            cur.push(r);
-        }
-        if !cur.is_empty() {
-            out.push(self.send_buffer(cur, false, now));
-        }
-        out
+        self.outbound.is_empty() && self.inbound.is_empty() && self.storing.is_empty()
     }
 
     /// The object from `FileReceived` is stored (`ok`): acknowledge it
@@ -673,11 +728,6 @@ impl Session {
             self.in_seq = Some(next.wrapping_sub(1) & 0x0F);
         }
         self.peer_fcs = b.fcs;
-        if let Some(ob) = &self.outbound {
-            if ob.phase == OutPhase::Held && fcs_allows(self.peer_fcs, ob.stream_rcb) {
-                out.extend(self.send_object(now));
-            }
-        }
         for r in b.records {
             match r.record_type() {
                 Some(RecordType::Nccr(nccr_srcb::SIGNOFF)) => {
@@ -728,35 +778,25 @@ impl Session {
                 }
                 Some(RecordType::Permission { stream_rcb }) => {
                     out.push(Action::Event(Event::StreamGranted(stream_rcb)));
-                    let offered = self.outbound.as_ref().is_some_and(|o| {
-                        o.stream_rcb == stream_rcb && o.phase == OutPhase::Offered
-                    });
-                    if offered {
-                        if fcs_allows(self.peer_fcs, stream_rcb) {
-                            out.extend(self.send_object(now));
-                        } else if let Some(o) = self.outbound.as_mut() {
-                            o.phase = OutPhase::Held;
+                    if let Some(o) = self.outbound.get_mut(&stream_rcb) {
+                        if o.phase == OutPhase::Offered {
+                            o.phase = OutPhase::Open;
                         }
                     }
                 }
                 Some(RecordType::Complete { stream_rcb }) => {
                     if self
                         .outbound
-                        .as_ref()
-                        .is_some_and(|o| o.stream_rcb == stream_rcb && o.phase == OutPhase::Sent)
+                        .get(&stream_rcb)
+                        .is_some_and(|o| o.phase == OutPhase::Sent)
                     {
-                        self.outbound = None;
+                        self.outbound.remove(&stream_rcb);
                     }
                     out.push(Action::Event(Event::StreamComplete(stream_rcb)))
                 }
                 Some(RecordType::Cancel { stream_rcb }) => {
-                    if self
-                        .outbound
-                        .as_ref()
-                        .is_some_and(|o| o.stream_rcb == stream_rcb)
-                    {
-                        self.outbound = None;
-                    }
+                    // Also in the middle of a transfer (receiver cancel).
+                    self.outbound.remove(&stream_rcb);
                     out.push(Action::Event(Event::StreamRefused {
                         stream_rcb,
                         reason: r.data().unwrap_or_default(),
@@ -960,6 +1000,18 @@ mod tests {
             .collect()
     }
 
+    /// Offer a whole file at once.
+    fn offer(c: &mut Session, rcb: u8, recs: Vec<NjeRecord>, now: Instant) -> Vec<Action> {
+        let a = c.offer(rcb, now).unwrap();
+        c.supply(rcb, recs, true);
+        a
+    }
+
+    /// All buffers the session has ready.
+    fn buffers(c: &mut Session, now: Instant) -> Vec<Action> {
+        std::iter::from_fn(|| c.next_buffer(now)).collect()
+    }
+
     fn sample_file(lines: usize) -> Vec<NjeRecord> {
         let e = njord_proto::ebcdic::encode;
         njord_proto::sendfile::SendFile {
@@ -998,13 +1050,11 @@ mod tests {
         let mut s = Session::new(cfg("DRNMIG9B", "DRNMIG9A"), State::Closed, now);
         assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
         let recs = sample_file(200);
-        let offer = c.offer_file(0x99, recs.clone(), now).unwrap();
-        assert!(
-            c.offer_file(0x99, recs.clone(), now).is_none(),
-            "one at a time"
-        );
-        let grant = s.on_data(&sends(&offer), now);
-        let data = c.on_data(&sends(&grant), now);
+        let request = offer(&mut c, 0x99, recs.clone(), now);
+        assert!(c.offer(0x99, now).is_none(), "one file per stream");
+        let grant = s.on_data(&sends(&request), now);
+        let mut data = c.on_data(&sends(&grant), now);
+        data.extend(buffers(&mut c, now));
         assert!(events(&data).contains(&Event::StreamGranted(0x99)));
         // Every buffer within 1012 bytes, DLE ETB included.
         let mut dec = Decoder::new();
@@ -1022,11 +1072,11 @@ mod tests {
             panic!("no file: {got:?}");
         };
         assert_eq!(records, recs);
-        assert!(c.is_sending());
+        assert!(c.is_sending(0x99));
         let c0 = s.file_stored(0x99, true, now);
         let done = c.on_data(&sends(&c0), now);
         assert_eq!(events(&done), vec![Event::StreamComplete(0x99)]);
-        assert!(!c.is_sending());
+        assert!(!c.is_sending(0x99));
     }
 
     /// Full buffers leave room for DLE ETB: 1010 of the agreed 1012 bytes,
@@ -1038,13 +1088,11 @@ mod tests {
             let now = Instant::now();
             let mut c = Session::new(cfg("DRNMIG9A", "DRNMIG9B"), State::Connected, now);
             let data: Vec<u8> = (0..len).map(|i| i as u8 | 0x81).collect();
-            c.outbound = Some(OutboundStream {
-                stream_rcb: 0x99,
-                phase: OutPhase::Offered,
-                records: vec![NjeRecord::compressed(0x99, 0x80, &data); 1500 / len + 40],
-            });
+            let recs = vec![NjeRecord::compressed(0x99, 0x80, &data); 1500 / len + 40];
+            offer(&mut c, 0x99, recs, now);
+            c.outbound.get_mut(&0x99).unwrap().phase = OutPhase::Open;
             let mut dec = Decoder::new();
-            dec.feed(&sends(&c.send_object(now)));
+            dec.feed(&sends(&buffers(&mut c, now)));
             while let Some(b) = dec.next_block().unwrap() {
                 for r in &b.records {
                     assert!(
@@ -1073,8 +1121,8 @@ mod tests {
         nofiles.accept_files = false;
         let mut s = Session::new(nofiles, State::Closed, now);
         assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
-        let offer = c.offer_file(0x99, sample_file(3), now).unwrap();
-        let b0 = s.on_data(&sends(&offer), now);
+        let a = offer(&mut c, 0x99, sample_file(3), now);
+        let b0 = s.on_data(&sends(&a), now);
         let ev = events(&c.on_data(&sends(&b0), now));
         assert_eq!(
             ev,
@@ -1083,7 +1131,7 @@ mod tests {
                 reason: REFUSE_REASON.to_vec()
             }]
         );
-        assert!(!c.is_sending());
+        assert!(!c.is_sending(0x99));
     }
 
     /// Draining: a stream in flight goes on to its end, a new offer gets
@@ -1100,10 +1148,11 @@ mod tests {
         let mut s = Session::new(cfg("DRNMIG9B", "DRNMIG9A"), State::Closed, now);
         assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
         assert!(s.is_idle());
-        let offer = c.offer_file(0x99, sample_file(3), now).unwrap();
-        let grant = s.on_data(&sends(&offer), now);
+        let request = offer(&mut c, 0x99, sample_file(3), now);
+        let grant = s.on_data(&sends(&request), now);
         s.set_draining(true);
-        let data = c.on_data(&sends(&grant), now);
+        let mut data = c.on_data(&sends(&grant), now);
+        data.extend(buffers(&mut c, now));
         let got = s.on_data(&sends(&data), now);
         assert!(matches!(
             events(&got).first(),
@@ -1116,8 +1165,8 @@ mod tests {
             vec![Event::StreamComplete(0x99)]
         );
         assert!(s.is_idle());
-        let offer = c.offer_file(0x99, sample_file(3), now).unwrap();
-        let b0 = s.on_data(&sends(&offer), now);
+        let request = offer(&mut c, 0x99, sample_file(3), now);
+        let b0 = s.on_data(&sends(&request), now);
         assert_eq!(
             events(&c.on_data(&sends(&b0), now)),
             vec![Event::StreamRefused {
@@ -1141,17 +1190,146 @@ mod tests {
         );
         let mut s = Session::new(cfg("DRNMIG9B", "DRNMIG9A"), State::Closed, now);
         assert_eq!(pump(&mut c, &mut s, sends(&a), now), (true, true));
-        c.offer_file(0x99, sample_file(3), now).unwrap();
+        offer(&mut c, 0x99, sample_file(3), now);
         let held = NjeBuffer::new(
             0x81,
             [0x8F, 0xCE],
             vec![NjeRecord::control(rcb::PERMISSION, 0x99)],
         );
         let a = c.on_data(&Block::single(held.encode()).encode(), now);
-        assert_eq!(sends(&a), Vec::<u8>::new(), "nothing sent while held");
-        let free = NjeBuffer::new(0x82, FCS_ALL_ENABLED, Vec::new());
-        let a = c.on_data(&Block::single(free.encode()).encode(), now);
-        assert!(!sends(&a).is_empty(), "sent once released");
+        assert_eq!(sends(&a), Vec::<u8>::new());
+        assert!(c.next_buffer(now).is_none(), "nothing sent while held");
+        fcs(&mut c, 0x82, FCS_ALL_ENABLED, now);
+        assert!(c.next_buffer(now).is_some(), "sent once released");
+    }
+
+    /// An empty buffer from the partner with this FCS.
+    fn fcs(c: &mut Session, bcb: u8, fcs: [u8; 2], now: Instant) {
+        let b = NjeBuffer::new(bcb, fcs, Vec::new());
+        assert_eq!(c.on_data(&Block::single(b.encode()).encode(), now), vec![]);
+    }
+
+    /// Stream RCB and number of records of each buffer in `actions`.
+    fn data_buffers(actions: &[Action]) -> Vec<(u8, usize)> {
+        let mut dec = Decoder::new();
+        dec.feed(&sends(actions));
+        let mut out = Vec::new();
+        while let Some(b) = dec.next_block().unwrap() {
+            for r in &b.records {
+                let b = NjeBuffer::decode(&r.data).unwrap();
+                let rcb = b.records[0].rcb;
+                assert!(b.records.iter().all(|r| r.rcb == rcb), "streams mixed");
+                out.push((rcb, b.records.len()));
+            }
+        }
+        out
+    }
+
+    fn connected() -> Session {
+        Session::new(
+            cfg("DRNMIG9A", "DRNMIG9B"),
+            State::Connected,
+            Instant::now(),
+        )
+    }
+
+    /// The partner holds the stream in the middle of a file (stream bit,
+    /// then wait-a-bit): nothing goes out on it and no records are asked
+    /// for, messages still go. Released, it goes on where it stopped.
+    #[test]
+    fn hold_in_the_middle_of_a_file() {
+        let now = Instant::now();
+        let mut c = connected();
+        let recs = sample_file(300);
+        c.offer(0x99, now).unwrap();
+        assert_eq!(c.wants(), None, "not before A0");
+        let grant = NjeBuffer::new(
+            0x80,
+            FCS_ALL_ENABLED,
+            vec![NjeRecord::control(rcb::PERMISSION, 0x99)],
+        );
+        c.on_data(&Block::single(grant.encode()).encode(), now);
+        assert_eq!(c.wants(), Some(0x99));
+        let (first, rest) = recs.split_at(100);
+        c.supply(0x99, first.to_vec(), false);
+        assert_eq!(c.wants(), None);
+        let mut sent = vec![c.next_buffer(now).unwrap()];
+        for (bcb, hold) in [(0x81, [0x8F, 0xCE]), (0x83, [0xCF, 0xCF])] {
+            fcs(&mut c, bcb, hold, now);
+            assert!(c.next_buffer(now).is_none(), "held by {hold:02X?}");
+            assert_eq!(c.wants(), None);
+            let n = Nmr::message("DRNMIG9A", Some("A"), "DRNMIG9B", Some("B"), "hi").unwrap();
+            assert!(c.send_nmr(&n, now).is_some());
+            fcs(&mut c, bcb + 1, FCS_ALL_ENABLED, now);
+            sent.push(c.next_buffer(now).expect("released"));
+        }
+        sent.extend(buffers(&mut c, now));
+        assert_eq!(c.wants(), Some(0x99), "less than a buffer left");
+        c.supply(0x99, rest.to_vec(), true);
+        sent.extend(buffers(&mut c, now));
+        assert_eq!(c.wants(), None);
+        let n: usize = data_buffers(&sent).iter().map(|b| b.1).sum();
+        assert_eq!(n, recs.len() + 1, "all records and EOF, each once");
+    }
+
+    /// Two files at the same time: the streams take turns, buffers are not
+    /// mixed, a hold on one lets the other go on, each C0 ends its own.
+    #[test]
+    fn streams_take_turns() {
+        let now = Instant::now();
+        let mut c = connected();
+        // The second file was stored from stream 1 and goes out on 2.
+        offer(&mut c, 0x99, sample_file(400), now);
+        offer(&mut c, 0xA9, sample_file(200), now);
+        let grant = NjeBuffer::new(
+            0x80,
+            FCS_ALL_ENABLED,
+            vec![
+                NjeRecord::control(rcb::PERMISSION, 0x99),
+                NjeRecord::control(rcb::PERMISSION, 0xA9),
+            ],
+        );
+        c.on_data(&Block::single(grant.encode()).encode(), now);
+        let four: Vec<Action> = (0..4).map(|_| c.next_buffer(now).unwrap()).collect();
+        let order: Vec<u8> = data_buffers(&four).iter().map(|b| b.0).collect();
+        assert_eq!(order, [0x99, 0xA9, 0x99, 0xA9]);
+        // Hold stream 1 only.
+        fcs(&mut c, 0x81, [0x8F, 0xCE], now);
+        let two = data_buffers(&buffers(&mut c, now));
+        assert!(
+            !two.is_empty() && two.iter().all(|b| b.0 == 0xA9),
+            "{two:?}"
+        );
+        let done = NjeBuffer::new(
+            0x82,
+            FCS_ALL_ENABLED,
+            vec![NjeRecord::control(rcb::COMPLETE, 0xA9)],
+        );
+        let a = c.on_data(&Block::single(done.encode()).encode(), now);
+        assert_eq!(events(&a), vec![Event::StreamComplete(0xA9)]);
+        assert!(c.is_sending(0x99) && !c.is_sending(0xA9));
+        let one = data_buffers(&buffers(&mut c, now));
+        assert!(!one.is_empty() && one.iter().all(|b| b.0 == 0x99));
+    }
+
+    /// B0 in the middle of a transfer (receiver cancel): nothing more goes
+    /// out on the stream.
+    #[test]
+    fn cancel_in_the_middle_of_a_file() {
+        let now = Instant::now();
+        let mut c = connected();
+        offer(&mut c, 0x99, sample_file(300), now);
+        c.outbound.get_mut(&0x99).unwrap().phase = OutPhase::Open;
+        c.next_buffer(now).unwrap();
+        let b0 = NjeBuffer::new(
+            0x80,
+            FCS_ALL_ENABLED,
+            vec![NjeRecord::compressed(rcb::CANCEL, 0x99, &REFUSE_REASON)],
+        );
+        let a = c.on_data(&Block::single(b0.encode()).encode(), now);
+        assert!(matches!(events(&a)[..], [Event::StreamRefused { .. }]));
+        assert!(c.next_buffer(now).is_none());
+        assert!(c.is_idle());
     }
 
     /// A reset BCB `A0+n` sets the expected count: the block `8n` after it

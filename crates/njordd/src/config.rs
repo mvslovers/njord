@@ -189,6 +189,10 @@ pub struct Link {
     /// TCP keepalive idle time in seconds. 0: off.
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u64,
+    /// Files sent at the same time, each on its own SYSOUT stream (1-7).
+    /// More than one only if the partner takes it: NJE38 has one stream.
+    #[serde(default = "default_streams")]
+    pub streams: u8,
     /// First sequence after ACK when we dial: "soh-enq" (we become
     /// primary) or "syn-nak" (the partner becomes primary, like RSCS).
     #[serde(default)]
@@ -212,6 +216,9 @@ fn default_retry_min() -> u64 {
 }
 fn default_retry_max() -> u64 {
     300
+}
+fn default_streams() -> u8 {
+    1
 }
 fn default_stopped_nak() -> u64 {
     10
@@ -270,6 +277,9 @@ impl Config {
             }
             if l.buffer < 300 {
                 return Err(format!("link {:?}: buffer must be at least 300", l.name));
+            }
+            if !(1..=7).contains(&l.streams) {
+                return Err(format!("link {:?}: streams must be 1 to 7", l.name));
             }
             if l.retry_min_secs == 0 || l.retry_max_secs < l.retry_min_secs {
                 return Err(format!(
