@@ -23,8 +23,7 @@ const HEADER_SEGMENT: usize = 256;
 /// NETDATA text unit keys used only when sending, named as in the values
 /// RSCS sends `[cap]`.
 mod k {
-    /// INMR02/03: 8-byte size, `0x1000` in every capture [unverified for
-    /// files over 4 KB].
+    /// INMR02/03: 8-byte file size, see [`super::SendFile::cms_size`].
     pub const SIZE: u16 = 0x102C;
     /// Data set organisation, `4000` (sequential).
     pub const DSORG: u16 = 0x003C;
@@ -130,10 +129,20 @@ impl Body {
 }
 
 impl SendFile {
+    /// File size as CMS gives it: a variable record takes its length plus
+    /// 2 bytes, in whole 4 KB blocks. CMS SENDFILE on DEARN sent X'E9000'
+    /// for 10,000 records of 931,404 bytes `[cap]`. MVS RECEIVE allocates
+    /// the data set from it.
+    fn cms_size(&self) -> u64 {
+        let bytes: u64 = self.records.iter().map(|r| r.len() as u64 + 2).sum();
+        bytes.div_ceil(4096).max(1) * 4096
+    }
+
     /// The NETDATA items, as RSCS orders them `[cap]`.
     pub fn netdata(&self) -> Vec<Item> {
         let e = ebcdic::encode;
         let max_len = self.records.iter().map(|r| r.len()).max().unwrap_or(1) as u64;
+        let size = self.cms_size();
         let stamp = |t: &str| format!("{t}000000");
         let mut items = vec![
             Item::Control(Control::new(
@@ -153,7 +162,7 @@ impl SendFile {
                 "INMR02",
                 Some(1),
                 vec![
-                    TextUnit::number_value(k::SIZE, 0x1000, 8),
+                    TextUnit::number_value(k::SIZE, size, 8),
                     TextUnit::number_value(k::DSORG, 0x4000, 2),
                     TextUnit::number_value(key::LRECL, max_len, 4),
                     TextUnit::text_value(k::UTILITY, "INMCOPY"),
@@ -170,7 +179,7 @@ impl SendFile {
                 "INMR03",
                 None,
                 vec![
-                    TextUnit::number_value(k::SIZE, 0x1000, 8),
+                    TextUnit::number_value(k::SIZE, size, 8),
                     TextUnit::number_value(k::DSORG, 0x4000, 2),
                     TextUnit::number_value(key::LRECL, CARD as u64, 4),
                     TextUnit::number_value(k::RECFM, 0x0001, 2),
@@ -320,6 +329,20 @@ mod tests {
             records: vec![ebcdic::encode("hello"), ebcdic::encode(" ")],
             style: Default::default(),
         }
+    }
+
+    #[test]
+    fn size_in_cms_blocks() {
+        let mut f = sample();
+        assert_eq!(f.cms_size(), 0x1000);
+        // The file DEARN sent back on 2026-12-22: 931,404 bytes in 10,000
+        // records, X'E9000'.
+        f.records = vec![vec![0x40; 93]; 9_999];
+        f.records.push(vec![0x40; 931_404 - 93 * 9_999]);
+        assert_eq!(f.cms_size(), 0xE9000);
+        let di = f.netdata();
+        let Item::Control(c) = &di[1] else { panic!() };
+        assert_eq!(c.units[0].values[0], 0xE9000u64.to_be_bytes());
     }
 
     #[test]
