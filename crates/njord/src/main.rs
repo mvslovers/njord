@@ -383,7 +383,7 @@ fn rdrlist(o: &Opts, user: Option<&str>) -> ExitCode {
             println!("no files");
             return;
         }
-        println!("ID   From              Name     Type     Class Device Recs  Date       Time");
+        println!("ID   From              Name     Type     Class Device  Recs Date       Time");
         for f in files {
             let t = f["time"].as_str().unwrap_or("");
             println!(
@@ -398,7 +398,7 @@ fn rdrlist(o: &Opts, user: Option<&str>) -> ExitCode {
                 clean(&f["ftype"]),
                 f["class"].as_str().unwrap_or(""),
                 f["device"].as_str().unwrap_or(""),
-                f["records"],
+                f["records"].as_u64().unwrap_or(0),
                 t.get(..10).unwrap_or(""),
                 t.get(11..19).unwrap_or(""),
                 if user.is_some() {
@@ -507,7 +507,7 @@ fn queue(o: &Opts) -> ExitCode {
                 clean(&f["name"]),
                 clean(&f["ftype"]),
                 f["link"].as_str().unwrap_or(""),
-                f["records"],
+                f["records"].as_u64().unwrap_or(0),
                 t.get(..10).unwrap_or(""),
                 t.get(11..19).unwrap_or(""),
             );
