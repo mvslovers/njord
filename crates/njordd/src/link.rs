@@ -245,7 +245,11 @@ pub async fn run(
         if was_up {
             warn!(link = %ctx.link.name, reason = %down, "link down");
         } else {
-            info!(link = %ctx.link.name, reason = %down, "connection attempt ended");
+            if matches!(down, Down::Session(CloseReason::SignonRefused(_))) {
+                warn!(link = %ctx.link.name, reason = %down, "signon refused");
+            } else {
+                info!(link = %ctx.link.name, reason = %down, "connection attempt ended");
+            }
         }
         let delay = match &down {
             _ if was_up => {
@@ -279,6 +283,7 @@ fn session_config(ctx: &Ctx) -> SessionConfig {
         idle_null: ctx.link.idle_null(),
         hello: ctx.link.hello,
         accept_files: ctx.node.spool_dir.is_some(),
+        passwords: ctx.link.passwords(),
     }
 }
 
@@ -397,6 +402,9 @@ async fn drive(
     stop: &mut watch::Receiver<bool>,
 ) -> (Down, bool) {
     let mut was_up = false;
+    if let Some(t) = &mut ctx.trace {
+        t.session_start();
+    }
     let mut buf = vec![0u8; 16384];
     let mut stopping = false;
     let mut draining = false;
@@ -458,6 +466,9 @@ async fn drive(
                 Action::Event(e) => {
                     if matches!(e, Event::Up { .. }) {
                         was_up = true;
+                        if let Some(t) = &mut ctx.trace {
+                            t.signed_on();
+                        }
                         ctx.status.set_up(&ctx.link.name);
                         look = true;
                     }

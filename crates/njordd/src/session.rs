@@ -10,7 +10,7 @@ use njord_proto::buffer::{
 };
 use njord_proto::control::{self, ControlRecord, Kind};
 use njord_proto::framing::{Block, Decoder};
-use njord_proto::nccr::{self, Signon, SignonKind};
+use njord_proto::nccr::{self, Password, Signon, SignonKind};
 use njord_proto::nmr::Nmr;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -32,6 +32,8 @@ pub struct SessionConfig {
     /// Grant SYSOUT/SYSIN streams (there is a spool). Without, offers are
     /// refused with B0.
     pub accept_files: bool,
+    /// Signon passwords to send and to require.
+    pub passwords: crate::config::Passwords,
 }
 
 /// B0 reason for a refused stream offer: X'0C08' "stream drained"
@@ -64,6 +66,8 @@ pub enum CloseReason {
     PeerSignoff,
     LocalStop,
     Timeout(&'static str),
+    /// A wrong or missing password, or the partner refused ours.
+    SignonRefused(String),
     Protocol(String),
 }
 
@@ -81,6 +85,7 @@ impl std::fmt::Display for CloseReason {
             CloseReason::PeerSignoff => write!(f, "peer signed off"),
             CloseReason::LocalStop => write!(f, "local stop"),
             CloseReason::Timeout(w) => write!(f, "timeout waiting for {w}"),
+            CloseReason::SignonRefused(m) => write!(f, "signon refused: {m}"),
             CloseReason::Protocol(m) => write!(f, "protocol error: {m}"),
         }
     }
@@ -640,14 +645,42 @@ impl Session {
         }
     }
 
+    /// Our signon record, with the passwords for this link.
+    fn signon(&self, kind: SignonKind, features: u8) -> Signon {
+        let mut s = Signon::new(kind, &self.cfg.local_node, self.cfg.buffer_size, features)
+            .expect("node name validated");
+        let p = &self.cfg.passwords;
+        s.line_password = p.send_line.unwrap_or(Password::BLANK);
+        s.node_password = p.send_node.unwrap_or(Password::BLANK);
+        s
+    }
+
+    /// Check the partner's passwords: what is wrong with them, never what
+    /// they are.
+    fn check_passwords(&self, s: &Signon) -> Result<Vec<Action>, String> {
+        let p = &self.cfg.passwords;
+        let mut notes = Vec::new();
+        for (what, want, got) in [
+            ("line", &p.require_line, &s.line_password),
+            ("node", &p.require_node, &s.node_password),
+        ] {
+            match want {
+                Some(w) if w == got => {}
+                Some(_) if got.is_blank() => {
+                    return Err(format!("partner sent no {what} password"));
+                }
+                Some(_) => return Err(format!("partner sent a wrong {what} password")),
+                None if !got.is_blank() => notes.push(Action::Event(Event::Note(format!(
+                    "partner sent a {what} password, but none is required here"
+                )))),
+                None => {}
+            }
+        }
+        Ok(notes)
+    }
+
     fn become_primary(&mut self, now: Instant) -> Vec<Action> {
-        let i = Signon::new(
-            SignonKind::Initial,
-            &self.cfg.local_node,
-            self.cfg.buffer_size,
-            self.cfg.features,
-        )
-        .expect("node name validated");
+        let i = self.signon(SignonKind::Initial, self.cfg.features);
         self.state = State::AwaitResponse;
         self.deadline = Some(now + self.cfg.handshake_timeout);
         vec![self.send_buffer(vec![i.to_record()], true, now)]
@@ -659,6 +692,14 @@ impl Session {
                 "signon buffer must hold one record".into(),
             ));
         };
+        if rec.record_type() == Some(RecordType::Nccr(nccr_srcb::SIGNOFF)) {
+            // njord's answer to a wrong password; NJE38 just hangs up.
+            return self.close(CloseReason::SignonRefused(
+                "partner signed off instead of answering the signon; \
+                 check the passwords on both sides"
+                    .into(),
+            ));
+        }
         let s = match Signon::from_record(rec) {
             Ok(s) if s.kind == expect => s,
             Ok(s) => {
@@ -677,32 +718,26 @@ impl Session {
                 self.cfg.remote_node
             )));
         }
-        let mut out = Vec::new();
+        // Before our J: a partner that fails does not see our passwords.
+        let mut out = match self.check_passwords(&s) {
+            Ok(notes) => notes,
+            Err(why) => {
+                // The spec names no answer; a signoff ends it in order.
+                let mut out = vec![self.send_buffer(vec![nccr::signoff()], false, now)];
+                out.extend(self.close(CloseReason::SignonRefused(why)));
+                return out;
+            }
+        };
         let (primary, mine) = match expect {
             SignonKind::Initial => {
-                let mut j = Signon::new(
-                    SignonKind::Response,
-                    &self.cfg.local_node,
-                    self.cfg.buffer_size,
-                    self.cfg.features & s.features[0],
-                )
-                .expect("node name validated");
+                let mut j = self.signon(SignonKind::Response, self.cfg.features & s.features[0]);
                 j.event = 0xFFFF_FFFF; // predefined connection, as RSCS sends it
                 // Answer an old partner in its own form: no NCCIFEAT.
                 j.short = s.short;
                 out.push(self.send_buffer(vec![j.to_record()], true, now));
                 (false, j)
             }
-            SignonKind::Response => (
-                true,
-                Signon::new(
-                    SignonKind::Initial,
-                    &self.cfg.local_node,
-                    self.cfg.buffer_size,
-                    self.cfg.features,
-                )
-                .expect("node name validated"),
-            ),
+            SignonKind::Response => (true, self.signon(SignonKind::Initial, self.cfg.features)),
         };
         let (init, resp) = if primary { (&mine, &s) } else { (&s, &mine) };
         self.agreed_buffer = nccr::agreed_buffer_size(init, resp);
@@ -961,6 +996,7 @@ mod tests {
             idle_null: None,
             hello: Hello::SohEnq,
             accept_files: true,
+            passwords: Default::default(),
         }
     }
 
@@ -1226,6 +1262,97 @@ mod tests {
         assert!(c.next_buffer(now).is_none(), "nothing sent while held");
         fcs(&mut c, 0x82, FCS_ALL_ENABLED, now);
         assert!(c.next_buffer(now).is_some(), "sent once released");
+    }
+
+    /// A client and a server with these passwords, run through the signon.
+    /// Returns whether each came up and why it closed.
+    fn signon_with(
+        client: crate::config::Passwords,
+        server: crate::config::Passwords,
+        hello: Hello,
+    ) -> [(bool, Option<CloseReason>); 2] {
+        let now = Instant::now();
+        let (mut cc, mut sc) = (cfg("NODEA", "NODEB"), cfg("NODEB", "NODEA"));
+        (cc.passwords, sc.passwords, cc.hello) = (client, server, hello);
+        let (mut c, a) = Session::client(cc, Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, now);
+        let mut s = Session::new(sc, State::Closed, now);
+        let mut res = [(false, None), (false, None)];
+        let mut note = |i: usize, acts: &[Action]| {
+            for a in acts {
+                match a {
+                    Action::Close(r) => {
+                        res[i].1.get_or_insert(r.clone());
+                    }
+                    Action::Event(Event::Up { .. }) => res[i].0 = true,
+                    _ => {}
+                }
+            }
+        };
+        let open = sends(&a);
+        let (srv, mut acts) =
+            Session::server(s.cfg.clone(), &ControlRecord::decode(&open).unwrap(), now);
+        s = srv;
+        for _ in 0..10 {
+            note(1, &acts);
+            let b = c.on_data(&sends(&acts), now);
+            note(0, &b);
+            acts = s.on_data(&sends(&b), now);
+        }
+        res
+    }
+
+    /// Passwords are checked by both ends, whichever is primary; the
+    /// reason says what is wrong, not the password.
+    #[test]
+    fn signon_passwords() {
+        use crate::config::Passwords;
+        let p = |s: &str| Password::new(s);
+        let a = Passwords {
+            send_line: p("ALINE"),
+            send_node: p("ANODE"),
+            require_line: p("BLINE"),
+            require_node: p("BNODE"),
+        };
+        let b = Passwords {
+            send_line: p("BLINE"),
+            send_node: p("BNODE"),
+            require_line: p("ALINE"),
+            require_node: p("ANODE"),
+        };
+        for hello in [Hello::SohEnq, Hello::SynNak] {
+            let ok = signon_with(a.clone(), b.clone(), hello);
+            assert_eq!(ok, [(true, None), (true, None)]);
+            // One end sends a wrong or no password: the other refuses.
+            let mut wrong = a.clone();
+            wrong.send_node = p("OTHER");
+            let mut none = a.clone();
+            none.send_line = None;
+            for (bad, why) in [
+                (wrong, "partner sent a wrong node password"),
+                (none, "partner sent no line password"),
+            ] {
+                let [client, server] = signon_with(bad.clone(), b.clone(), hello);
+                // The refused end is told, unless it was up already.
+                assert!(client.0 || matches!(client.1, Some(CloseReason::SignonRefused(_))));
+                assert_eq!(
+                    server,
+                    (false, Some(CloseReason::SignonRefused(why.into())))
+                );
+                // The same with the roles turned round.
+                let [client, _] = signon_with(b.clone(), bad, hello);
+                assert_eq!(
+                    client,
+                    (false, Some(CloseReason::SignonRefused(why.into())))
+                );
+            }
+            // Sent but not required: fine.
+            let mut open = b.clone();
+            (open.require_line, open.require_node) = (None, None);
+            assert_eq!(
+                signon_with(a.clone(), open, hello),
+                [(true, None), (true, None)]
+            );
+        }
     }
 
     /// An empty buffer from the partner with this FCS.

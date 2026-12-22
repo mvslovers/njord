@@ -25,6 +25,7 @@ fn cfg() -> SessionConfig {
         idle_null: None,
         hello: Hello::SohEnq,
         accept_files: true,
+        passwords: Default::default(),
     }
 }
 

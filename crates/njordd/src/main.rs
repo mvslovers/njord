@@ -52,6 +52,7 @@ fn main() -> ExitCode {
     rt.block_on(async move {
         let (stop_tx, stop_rx) = watch::channel(false);
         info!(node = %cfg.node.name, version = env!("CARGO_PKG_VERSION"), "njordd starting");
+        cfg.warn_if_readable(&path);
         let (reload_tx, reload_rx) = tokio::sync::mpsc::channel(1);
         let daemon = tokio::spawn(njordd::run_reloadable(
             cfg,
@@ -97,6 +98,7 @@ async fn wait_for_signal(path: PathBuf, reload: tokio::sync::mpsc::Sender<Config
                 _ = hup.recv() => match Config::load(&path) {
                     Ok(c) => {
                         info!(config = %path.display(), "SIGHUP: reloading config");
+                        c.warn_if_readable(&path);
                         if reload.try_send(c).is_err() {
                             error!("SIGHUP: a reload is still being applied, this one is dropped; send SIGHUP again");
                         }

@@ -292,6 +292,10 @@ with features `00000000`, V3 (DRNMIG1A) with `10000000`.
 The spec table lists NCCINODE at offset 4 in I and 3 in J `[Z p.141, 143]`;
 the capture has it at **3** in both `[cap-b 14:55:21]`. Use 3.
 
+**Passwords.** EBCDIC, padded with blanks; blanks mean none. The spec
+names no answer to a wrong one. NJE38 ends its link task; njord sends a
+signoff (B) in place of the J and closes. Not yet seen live with RSCS.
+
 ### 5.2 Response signon (J)
 
 Same layout, SRCB `D1`, node name = secondary. NCCIEVNT: 0, or

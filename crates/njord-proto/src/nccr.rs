@@ -31,6 +31,35 @@ pub enum SignonKind {
     Response,
 }
 
+/// A line or node password field: 8 characters, blanks if none is given.
+/// `Debug` does not show it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Password(pub [u8; 8]);
+
+impl Password {
+    pub const BLANK: Password = Password([ebcdic::BLANK; 8]);
+
+    /// 1 to 8 printable ASCII characters without blanks, folded to upper
+    /// case as RSCS and NJE38 do. None if `s` is not that.
+    pub fn new(s: &str) -> Option<Self> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        ebcdic::encode_padded(&s.to_ascii_uppercase()).map(Password)
+    }
+
+    pub fn is_blank(&self) -> bool {
+        // Some senders may leave the field zero.
+        self.0.iter().all(|b| matches!(b, 0 | 0x40))
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.is_blank() { "blank" } else { "set" })
+    }
+}
+
 /// Initial or response signon. Raw field bytes are kept so that
 /// re-encoding is byte-identical.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +72,8 @@ pub struct Signon {
     pub resistance: u16,
     /// Largest buffer the sender can receive.
     pub buffer_size: u16,
-    pub line_password: [u8; 8],
-    pub node_password: [u8; 8],
+    pub line_password: Password,
+    pub node_password: Password,
     pub flags: u8,
     /// Zero when the record has no NCCIFEAT (`short`).
     pub features: [u8; 4],
@@ -63,8 +92,8 @@ impl Signon {
             event: 0,
             resistance: 0,
             buffer_size,
-            line_password: [ebcdic::BLANK; 8],
-            node_password: [ebcdic::BLANK; 8],
+            line_password: Password::BLANK,
+            node_password: Password::BLANK,
             flags: 0,
             features: [features, 0, 0, 0],
             short: false,
@@ -112,8 +141,8 @@ impl Signon {
             event: u32::from_be_bytes(b[10..14].try_into().unwrap()),
             resistance: u16::from_be_bytes([b[14], b[15]]),
             buffer_size: u16::from_be_bytes([b[16], b[17]]),
-            line_password: b[18..26].try_into().unwrap(),
-            node_password: b[26..34].try_into().unwrap(),
+            line_password: Password(b[18..26].try_into().unwrap()),
+            node_password: Password(b[26..34].try_into().unwrap()),
             flags: b[34],
             features: if short {
                 [0; 4]
@@ -138,8 +167,8 @@ impl Signon {
             body.extend_from_slice(&self.event.to_be_bytes());
             body.extend_from_slice(&self.resistance.to_be_bytes());
             body.extend_from_slice(&self.buffer_size.to_be_bytes());
-            body.extend_from_slice(&self.line_password);
-            body.extend_from_slice(&self.node_password);
+            body.extend_from_slice(&self.line_password.0);
+            body.extend_from_slice(&self.node_password.0);
             body.push(self.flags);
             return NjeRecord {
                 rcb: rcb::NCCR,
@@ -154,8 +183,8 @@ impl Signon {
         body.extend_from_slice(&self.event.to_be_bytes());
         body.extend_from_slice(&self.resistance.to_be_bytes());
         body.extend_from_slice(&self.buffer_size.to_be_bytes());
-        body.extend_from_slice(&self.line_password);
-        body.extend_from_slice(&self.node_password);
+        body.extend_from_slice(&self.line_password.0);
+        body.extend_from_slice(&self.node_password.0);
         body.push(self.flags);
         body.extend_from_slice(&self.features);
         body.extend_from_slice(&self.extension);
@@ -224,6 +253,25 @@ mod tests {
         let j = Signon::from_record(&NjeBuffer::decode(&RSCS_J).unwrap().records[0]).unwrap();
         assert_eq!(agreed_features(&s, &j), [0x10, 0, 0, 0]);
         assert_eq!(agreed_buffer_size(&s, &j), 1012);
+    }
+
+    /// Passwords go into NCCILPAS (offset 20 from the RCB) and NCCINPAS
+    /// (28), upper case, and never show in `Debug`.
+    #[test]
+    fn passwords() {
+        let mut s = Signon::new(SignonKind::Initial, "NODEA", 1012, 0).unwrap();
+        s.line_password = Password::new("line1").unwrap();
+        s.node_password = Password::new("NODEPASS").unwrap();
+        let r = s.to_record();
+        assert_eq!(r.body[18..26], ebcdic::encode("LINE1   "));
+        assert_eq!(r.body[26..34], ebcdic::encode("NODEPASS"));
+        assert_eq!(Signon::from_record(&r).unwrap(), s);
+        let d = format!("{s:?}");
+        assert!(d.contains("line_password: set, node_password: set"), "{d}");
+        assert!(format!("{:?}", Password::BLANK).contains("blank"));
+        for bad in ["", "NINECHARS", "A B", "\u{e4}"] {
+            assert!(Password::new(bad).is_none(), "{bad:?}");
+        }
     }
 
     /// Initial signon from RSCS Networking Release 2 (DMTNJI), DRNMIG1B

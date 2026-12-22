@@ -194,7 +194,9 @@ guide and source (DRNMIG3A runs v2.3.0).
   files from SYSTEM. njord does the same.
 - **Link passwords.** RSCS TCPNJE links can require line and node
   passwords in the signon (`RLPASS`/`RNPASS`, sent: `TLPASS`/`TNPASS`;
-  newer RSCS also TLS). NJE38 and Hercules TCPNJE have none.
+  newer RSCS also TLS). NJE38's line driver can send and check a line
+  password (`MC7VER` in DMTXJE), but its `LINK` statement has no operand
+  for one, so in practice it has none. Hercules TCPNJE has none.
 - **Flooding.** RSCS: `SLOWDOWN` holds input on all links when too many
   files are queued; `MAXHOPS` (64) drops looping traffic; `QMSGLIM` caps
   query replies. No inbound file size or message rate limit was found.
@@ -202,8 +204,17 @@ guide and source (DRNMIG3A runs v2.3.0).
 ### njord (2026-12-02)
 
 - Allowed IPs per link (`allow_from`), node name check in OPEN: built.
-  Signon passwords: njord sends blanks and checks none (gap; RSCS has
-  them).
+- Signon passwords per link (2026-12-22): `send_line_password` and
+  `send_node_password` (on RSCS `RLPASS`, `RNPASS`),
+  `require_line_password` and `require_node_password` (`TLPASS`,
+  `TNPASS`). 1 to 8 characters, folded to upper case. A
+  wrong or missing one ends the signon with a signoff before our own
+  passwords go out (if we answer the signon), `WARN signon refused` says
+  which one was wrong, and the usual retry delays apply. NJE sends them in
+  clear text: they keep out mistakes and casual visitors, not someone who
+  reads the line; keep `allow_from` too. Passwords do not appear in logs,
+  config errors or traces (`5C` there); njordd warns if other users can
+  read the config file.
 - API: Unix socket, rights by the caller's uid, operators in `[users]
   ops`. No TCP API.
 - Commands from other nodes: the default commands only query, as RSCS

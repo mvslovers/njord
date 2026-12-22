@@ -35,6 +35,7 @@ impl Peer {
             idle_null: None,
             hello: Hello::SohEnq,
             accept_files: true,
+            passwords: Default::default(),
         };
         let (s, a) = Session::client(
             cfg,

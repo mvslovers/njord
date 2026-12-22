@@ -1,5 +1,6 @@
 //! TOML configuration. See `internal/05-operations.md`.
 
+use njord_proto::nccr::Password;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -156,6 +157,54 @@ fn default_hold_days() -> u16 {
     7
 }
 
+/// The TOML reader's message; it quotes the line, except one that holds a
+/// password.
+fn toml_error(text: &str, e: &toml::de::Error) -> String {
+    let at = e.span().map_or(0, |s| s.start.min(text.len()));
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line = text[start..].lines().next().unwrap_or("");
+    if line.contains("password") {
+        let n = text[..start].lines().count() + 1;
+        return format!("line {n} (a password, not shown): {}", e.message());
+    }
+    e.to_string()
+}
+
+/// A password as written in the config. `Debug` does not show it, and a bad
+/// one is reported by [`Config::parse`], not by the TOML reader, whose
+/// messages quote the line.
+#[derive(Clone, PartialEq)]
+pub struct Secret(String);
+
+impl Secret {
+    fn password(&self) -> Option<Password> {
+        Password::new(&self.0)
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(hidden)")
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Anything else than a string is kept as a bad password.
+        let v = toml::Value::deserialize(d)?;
+        Ok(Secret(v.as_str().unwrap_or("").to_string()))
+    }
+}
+
+/// Passwords in the signon, fields of a link.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Passwords {
+    pub send_line: Option<Password>,
+    pub send_node: Option<Password>,
+    pub require_line: Option<Password>,
+    pub require_node: Option<Password>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Link {
@@ -193,6 +242,13 @@ pub struct Link {
     /// More than one only if the partner takes it: NJE38 has one stream.
     #[serde(default = "default_streams")]
     pub streams: u8,
+    /// Line and node password we send in the signon (RSCS on the other
+    /// side: `RLPASS`, `RNPASS`). 1-8 characters, upper-cased.
+    pub send_line_password: Option<Secret>,
+    pub send_node_password: Option<Secret>,
+    /// Passwords the partner must send (its `TLPASS`, `TNPASS`).
+    pub require_line_password: Option<Secret>,
+    pub require_node_password: Option<Secret>,
     /// First sequence after ACK when we dial: "soh-enq" (we become
     /// primary) or "syn-nak" (the partner becomes primary, like RSCS).
     #[serde(default)]
@@ -228,6 +284,25 @@ fn default_keepalive() -> u64 {
 }
 
 impl Link {
+    fn secrets(&self) -> [(&'static str, Option<&Secret>); 4] {
+        [
+            ("send_line_password", self.send_line_password.as_ref()),
+            ("send_node_password", self.send_node_password.as_ref()),
+            ("require_line_password", self.require_line_password.as_ref()),
+            ("require_node_password", self.require_node_password.as_ref()),
+        ]
+    }
+
+    pub fn passwords(&self) -> Passwords {
+        let [sl, sn, rl, rn] = self.secrets().map(|(_, s)| s.and_then(Secret::password));
+        Passwords {
+            send_line: sl,
+            send_node: sn,
+            require_line: rl,
+            require_node: rn,
+        }
+    }
+
     pub fn handshake_timeout(&self) -> Duration {
         Duration::from_secs(self.handshake_timeout_secs)
     }
@@ -253,8 +328,24 @@ impl Config {
         Self::parse(&text)
     }
 
+    /// Warn if other users can read the passwords in the config file.
+    pub fn warn_if_readable(&self, path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let secret = self
+            .links
+            .iter()
+            .any(|l| l.passwords() != Passwords::default());
+        let open = std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o004 != 0);
+        if secret && open {
+            tracing::warn!(
+                "{} holds link passwords and any user can read it (chmod o-r)",
+                path.display()
+            );
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
-        let c: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        let c: Config = toml::from_str(text).map_err(|e| toml_error(text, &e))?;
         if !valid_node(&c.node.name) {
             return Err(format!(
                 "node.name {:?}: 1-8 characters A-Z 0-9 @#$",
@@ -277,6 +368,15 @@ impl Config {
             }
             if l.buffer < 300 {
                 return Err(format!("link {:?}: buffer must be at least 300", l.name));
+            }
+            for (key, s) in l.secrets() {
+                if s.is_some_and(|s| s.password().is_none()) {
+                    return Err(format!(
+                        "link {:?}: {key} must be a string of 1 to 8 characters, \
+                         printable ASCII without blanks",
+                        l.name
+                    ));
+                }
             }
             if !(1..=7).contains(&l.streams) {
                 return Err(format!("link {:?}: streams must be 1 to 7", l.name));
@@ -333,6 +433,32 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bad passwords are refused, and no message or debug output shows one.
+    #[test]
+    fn passwords() {
+        let cfg = |line: &str| {
+            Config::parse(&format!(
+                "[node]\nname = \"NJTEST\"\n[[link]]\nname = \"PEER\"\n{line}\n"
+            ))
+        };
+        let c = cfg("send_line_password = \"hunter2\"").unwrap();
+        assert_eq!(c.links[0].passwords().send_line, Password::new("HUNTER2"));
+        assert_eq!(c.links[0].passwords().require_line, None);
+        assert!(!format!("{c:?}").contains("hunter2"));
+        for bad in [
+            "send_line_password = \"hunter2hunter2\"",
+            "require_node_password = \"hunter2 x\"",
+            "require_node_password = \"\"",
+            "send_node_password = 98765",
+            "send_node_password = \"hunter2",
+            "require_line_password = hunter2",
+        ] {
+            let e = cfg(bad).unwrap_err();
+            assert!(e.contains("password"), "{e}");
+            assert!(!e.contains("hunter2") && !e.contains("98765"), "{e}");
+        }
+    }
 
     #[test]
     fn example() {
