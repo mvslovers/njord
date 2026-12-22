@@ -23,7 +23,7 @@ operators only (403 otherwise, 404 for an unknown link or action),
 answers `{name, mode}` with the mode now set: `active`, `drain` or
 `stopped`. `GET /v1/links` shows each link's `mode`. A stopped link signs
 off, does not dial and refuses an incoming OPEN with NAK 04 (temporary,
-retry later `[Z p.210]`). `drain` stops offering queued files, refuses new
+retry later `[Z p.210]`), sent `stopped_nak_secs` after the OPEN. `drain` stops offering queued files, refuses new
 offers from the partner with B0 (reason X'0C08' "stream drained"), lets
 the streams in flight finish, then signs off and is `stopped`; draining a
 stopped link leaves it stopped. The mode is not in the config: a reload

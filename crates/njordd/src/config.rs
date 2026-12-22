@@ -178,6 +178,11 @@ pub struct Link {
     pub retry_min_secs: u64,
     #[serde(default = "default_retry_max")]
     pub retry_max_secs: u64,
+    /// While the link is stopped, hold an incoming OPEN this many seconds
+    /// before the NAK, so that a partner that redials at once does not
+    /// loop.
+    #[serde(default = "default_stopped_nak")]
+    pub stopped_nak_secs: u64,
     /// Send a null buffer after this many seconds without sending. 0: never.
     #[serde(default)]
     pub idle_null_secs: u64,
@@ -207,6 +212,9 @@ fn default_retry_min() -> u64 {
 }
 fn default_retry_max() -> u64 {
     300
+}
+fn default_stopped_nak() -> u64 {
+    10
 }
 fn default_keepalive() -> u64 {
     60

@@ -32,6 +32,7 @@ fn config(port: u16, socket: &Path, buffer: u32) -> Config {
         name = "PEER"
         allow_from = ["127.0.0.1"]
         buffer = {buffer}
+        stopped_nak_secs = 1
         "#,
         socket.display()
     ))
@@ -126,7 +127,14 @@ async fn stop_start_drain() {
     assert_eq!(control(&client, "stop").await["mode"], "stopped");
     signed_off(&mut p).await;
     wait_for("PEER down", || status.get("PEER").is_some_and(|s| !s.up)).await;
+    // The NAK is held back (stopped_nak_secs) so a partner cannot loop.
+    let t = Instant::now();
     assert_eq!(open(port).await, (Kind::Nak, control::reason::TEMPORARY));
+    assert!(t.elapsed() >= Duration::from_millis(900), "NAK not delayed");
+    // Held NAKs do not block the link: a second OPEN at the same time.
+    let (a, b) = tokio::join!(open(port), open(port));
+    assert_eq!(a, (Kind::Nak, control::reason::TEMPORARY));
+    assert_eq!(b, (Kind::Nak, control::reason::TEMPORARY));
     let c = client.clone();
     let links = tokio::task::spawn_blocking(move || c.links())
         .await

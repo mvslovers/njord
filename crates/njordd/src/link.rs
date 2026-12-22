@@ -153,8 +153,16 @@ pub async fn run(
                     Some(serve(&mut ctx, &mut sending, inb, &mut inbound, &mut stop).await)
                 } else {
                     // Spec: NAK 04, temporary, retry later `[Z p.210]`.
+                    // Some partners (RSCS on DEARN) redial at once; the
+                    // NAK is held back so they do not loop. Held in its
+                    // own task, the link still answers start and stop.
                     info!(link = %ctx.link.name, peer = %inb.peer, "link stopped, inbound OPEN refused");
-                    refuse(inb, control::reason::TEMPORARY, &ctx.link.name).await;
+                    let delay = Duration::from_secs(ctx.link.stopped_nak_secs);
+                    let name = ctx.link.name.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        refuse(inb, control::reason::TEMPORARY, &name).await;
+                    });
                     None
                 }
             }

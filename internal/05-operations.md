@@ -55,6 +55,11 @@ offers (B0), then signs off and leaves the link stopped. Operators only.
 `njord links` shows `stopped` and `draining`. Files for a stopped link
 wait in the outbox.
 
+The NAK for a stopped link comes `stopped_nak_secs` (link setting,
+default 10) after the OPEN. RSCS on DEARN redials at once after NAK 04,
+about five times a second (seen 2026-12-22); the delay keeps that to one
+attempt per interval. NJE38 backs off by itself (5, 10, 20, 40, then 60 s).
+
 ## Spool
 
 - A directory, e.g. `/var/spool/njord`, one file per spool entry plus
