@@ -555,6 +555,24 @@ struct FileIn {
     lines: Vec<String>,
     /// Last change of the file, RFC 3339; default now.
     changed: Option<String>,
+    /// Record format: `V` (default) or `F`.
+    recfm: Option<String>,
+    /// Record length for `F`, default 80.
+    lrecl: Option<u32>,
+}
+
+/// The fixed record length asked for, None for RECFM V.
+fn fixed_lrecl(f: &FileIn) -> Result<Option<u32>, ApiError> {
+    let recfm = f.recfm.as_deref().unwrap_or("V").to_uppercase();
+    match (recfm.as_str(), f.lrecl) {
+        ("V", None) => Ok(None),
+        ("V", Some(_)) => Err(ApiError::bad("lrecl needs recfm F")),
+        ("F", l) => match l.unwrap_or(80) {
+            l @ 1..=65535 => Ok(Some(l)),
+            _ => Err(ApiError::bad("lrecl must be 1 to 65535")),
+        },
+        _ => Err(ApiError::bad("recfm must be F or V")),
+    }
 }
 
 /// CMS file name or type: 1-8 of A-Z 0-9 $ # @ + - : _ (upper-cased).
@@ -626,6 +644,16 @@ async fn post_file(
     if records.iter().any(|r| r.len() > 65535) {
         return Err(ApiError::bad("a line is longer than 65535 bytes"));
     }
+    let fixed = fixed_lrecl(&f)?;
+    if let Some(l) = fixed {
+        if let Some(i) = records.iter().position(|r| r.len() > l as usize) {
+            return Err(ApiError::bad(&format!(
+                "line {} has {} characters, more than lrecl {l}",
+                i + 1,
+                records[i].len()
+            )));
+        }
+    }
     let local = to_node == st.node;
     if local {
         let login = st.users.read().unwrap().login_for(&to_user);
@@ -667,6 +695,7 @@ async fn post_file(
         sent_stck: njord_proto::sendfile::unix_micros_to_stck(sent.as_microsecond()),
         changed: digits(changed),
         records,
+        fixed,
         style: Default::default(),
     };
     let Some((link, kick)) = route else {

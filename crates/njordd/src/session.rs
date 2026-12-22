@@ -978,6 +978,7 @@ mod tests {
             records: (0..lines)
                 .map(|i| e(&format!("line {i} {}", "x".repeat(i % 70))))
                 .collect(),
+            fixed: None,
             style: Default::default(),
         }
         .records()

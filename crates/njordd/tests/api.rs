@@ -412,6 +412,18 @@ async fn file_goes_out() {
     );
     assert!(bad_name.contains("not a CMS file name"), "{bad_name}");
 
+    // RECFM F: a line longer than LRECL refuses the file.
+    let c = client.clone();
+    let too_long = tokio::task::spawn_blocking(move || {
+        let l = ["ok".to_string(), "x".repeat(81)];
+        c.send_file_as("BOB@PEER", "A", "B", &l, None, Some(80))
+            .unwrap_err()
+            .to_string()
+    })
+    .await
+    .unwrap();
+    assert!(too_long.contains("line 2 has 81 characters"), "{too_long}");
+
     let lines: Vec<String> = (0..60)
         .map(|i| format!("line {i}"))
         .chain(["".to_string()])

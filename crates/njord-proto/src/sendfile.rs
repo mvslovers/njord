@@ -29,8 +29,9 @@ mod k {
     pub const DSORG: u16 = 0x003C;
     /// INMR02: utility, `INMCOPY`.
     pub const UTILITY: u16 = 0x1028;
-    /// Record format: `0002` in INMR02 (CMS variable records), `0001` in
-    /// INMR03.
+    /// Record format: in INMR02 `0002` for CMS variable records, `8000` for
+    /// fixed ones (F 80 file from CMS SENDFILE on DEARN, 2026-12-22 `[cap]`);
+    /// `0001` in INMR03.
     pub const RECFM: u16 = 0x0049;
     /// INMR02: CMS file mode number (`1` for A1, `2` for A2).
     pub const MODE_NUMBER: u16 = 0x102D;
@@ -63,6 +64,9 @@ pub struct SendFile {
     /// Records of the file, EBCDIC, as CMS holds them: a record is never
     /// empty (an empty line is one blank).
     pub records: Vec<Vec<u8>>,
+    /// Fixed records (RECFM F) of this length; shorter ones are padded with
+    /// blanks. None: variable records (RECFM V).
+    pub fixed: Option<u32>,
     /// Class, job name and priority; `Style::default()` for a SENDFILE.
     pub style: Style,
 }
@@ -132,8 +136,12 @@ impl SendFile {
     /// File size as CMS gives it: a variable record takes its length plus
     /// 2 bytes, in whole 4 KB blocks. CMS SENDFILE on DEARN sent X'E9000'
     /// for 10,000 records of 931,404 bytes `[cap]`. MVS RECEIVE allocates
-    /// the data set from it.
+    /// the data set from it. A fixed file is records times length, not
+    /// rounded: 73 records F 80 gave X'16D0' `[cap]`.
     fn cms_size(&self) -> u64 {
+        if let Some(l) = self.fixed {
+            return self.records.len() as u64 * u64::from(l);
+        }
         let bytes: u64 = self.records.iter().map(|r| r.len() as u64 + 2).sum();
         bytes.div_ceil(4096).max(1) * 4096
     }
@@ -141,7 +149,11 @@ impl SendFile {
     /// The NETDATA items, as RSCS orders them `[cap]`.
     pub fn netdata(&self) -> Vec<Item> {
         let e = ebcdic::encode;
-        let max_len = self.records.iter().map(|r| r.len()).max().unwrap_or(1) as u64;
+        let longest = self.records.iter().map(|r| r.len()).max().unwrap_or(1) as u64;
+        let (recfm, lrecl) = match self.fixed {
+            Some(l) => (0x8000, u64::from(l)),
+            None => (0x0002, longest),
+        };
         let size = self.cms_size();
         let stamp = |t: &str| format!("{t}000000");
         let mut items = vec![
@@ -164,9 +176,9 @@ impl SendFile {
                 vec![
                     TextUnit::number_value(k::SIZE, size, 8),
                     TextUnit::number_value(k::DSORG, 0x4000, 2),
-                    TextUnit::number_value(key::LRECL, max_len, 4),
+                    TextUnit::number_value(key::LRECL, lrecl, 4),
                     TextUnit::text_value(k::UTILITY, "INMCOPY"),
-                    TextUnit::number_value(k::RECFM, 0x0002, 2),
+                    TextUnit::number_value(k::RECFM, recfm, 2),
                     TextUnit::new(
                         key::DSNAME,
                         vec![e(&self.file_mode), e(&self.file_name), e(&self.file_type)],
@@ -186,7 +198,13 @@ impl SendFile {
                 ],
             )),
         ];
-        items.extend(self.records.iter().map(|r| Item::Data(r.clone())));
+        items.extend(self.records.iter().map(|r| {
+            let mut r = r.clone();
+            if let Some(l) = self.fixed {
+                r.resize(r.len().max(l as usize), BLANK);
+            }
+            Item::Data(r)
+        }));
         items.push(Item::Control(Control::new("INMR06", None, vec![])));
         items
     }
@@ -327,8 +345,28 @@ mod tests {
             sent_stck: unix_micros_to_stck(1_795_000_000_000_000),
             changed: "20261120100000".into(),
             records: vec![ebcdic::encode("hello"), ebcdic::encode(" ")],
+            fixed: None,
             style: Default::default(),
         }
+    }
+
+    /// RECFM F: padded records, LRECL and RECFM in INMR02, exact size.
+    #[test]
+    fn fixed_records() {
+        let mut f = sample();
+        f.fixed = Some(80);
+        let items = f.netdata();
+        let Item::Control(c) = &items[1] else {
+            panic!()
+        };
+        let unit = |k: u16| c.units.iter().find(|u| u.key == k).unwrap().values[0].clone();
+        assert_eq!(unit(k::RECFM), [0x80, 0x00]);
+        assert_eq!(unit(key::LRECL), [0, 0, 0, 80]);
+        assert_eq!(unit(k::SIZE), 160u64.to_be_bytes());
+        let u = netdata::unpack(&f.cards()).unwrap();
+        assert!(u.records.iter().all(|r| r.len() == 80));
+        assert_eq!(u.records[0][..5], ebcdic::encode("hello"));
+        assert_eq!(u.records[0][5..], [BLANK; 75]);
     }
 
     #[test]

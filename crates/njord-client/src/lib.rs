@@ -284,7 +284,7 @@ impl Client {
         self.json("DELETE", &format!("/v1/spool/{id}"), None)
     }
 
-    /// Queue a text file for `USER@NODE` as CMS file `name ftype`;
+    /// Queue a text file for `USER@NODE` as CMS file `name ftype`, RECFM V;
     /// returns `{id, link}`. `changed` is RFC 3339.
     pub fn send_file(
         &self,
@@ -294,13 +294,29 @@ impl Client {
         lines: &[String],
         changed: Option<&str>,
     ) -> Result<Value> {
-        self.json(
-            "POST",
-            "/v1/files",
-            Some(&serde_json::json!({
-                "to": to, "name": name, "ftype": ftype, "lines": lines, "changed": changed,
-            })),
-        )
+        self.send_file_as(to, name, ftype, lines, changed, None)
+    }
+
+    /// As [`Client::send_file`], with fixed records of length `lrecl`
+    /// (RECFM F) if given. A line longer than that is an error.
+    pub fn send_file_as(
+        &self,
+        to: &str,
+        name: &str,
+        ftype: &str,
+        lines: &[String],
+        changed: Option<&str>,
+        lrecl: Option<u32>,
+    ) -> Result<Value> {
+        let mut body = serde_json::json!({
+            "to": to, "name": name, "ftype": ftype, "lines": lines, "changed": changed,
+        });
+        // Left out for V, so that an older njordd takes it too.
+        if let Some(l) = lrecl {
+            body["recfm"] = "F".into();
+            body["lrecl"] = l.into();
+        }
+        self.json("POST", "/v1/files", Some(&body))
     }
 
     /// Files waiting to be sent (own, or all for operators).

@@ -716,6 +716,7 @@ impl Router {
                 .iter()
                 .map(|l| njord_proto::ebcdic::encode(if l.is_empty() { " " } else { l }))
                 .collect(),
+            fixed: None,
             // Job name: the sender, as for njord's own files (RSCS
             // would say RSCS0000; Mike, 2026-12-02).
             style: njord_proto::sendfile::Style {

@@ -559,7 +559,7 @@ byte for byte; the headers match except for the fields listed below.
     (`yyyymmddhhmmss` + `000000`), `102F` file count 1 (4 bytes).
   - INMR02 (file 1): `102C` file size (8 bytes), `003C` `4000`, `0042`
     length of the longest record (4 bytes), `1028` `INMCOPY`, `0049`
-    `0002`, `0002` mode/name/type, `102D` mode number, `1021` last change
+    `0002` (RECFM V; F is `8000` with the record length in `0042`), `0002` mode/name/type, `102D` mode number, `1021` last change
     (20 digits).
   - INMR03: `102C` as in INMR02, `003C` `4000`, `0042` 80, `0049` `0001`.
   - Data: one segment per record (`C0`); an empty line is one blank, as
@@ -568,7 +568,8 @@ byte for byte; the headers match except for the fields listed below.
     to 255 bytes correctly (DEARN, 2026-12-22).
   - `102C`: record lengths plus 2 bytes per record, rounded up to 4 KB
     blocks. CMS SENDFILE sent `0xE9000` for 10,000 records of 931,404
-    bytes `[cap]`. It matters: NJE38 RECEIVE allocates the data set from
+    bytes `[cap]`. For RECFM F it is records times LRECL, not rounded:
+    `0x16D0` for 73 records F 80 `[cap 2026-12-22]`. It matters: NJE38 RECEIVE allocates the data set from
     it and ended with SB37 when njord sent a fixed `0x1000` (2026-12-22).
   - INMR06, then zeros to the end of the last card.
   - njord sends file mode `A1` and the file's mtime in UTC as `1021`.

@@ -85,6 +85,9 @@ are listed in `[users] ops` (no `njord-ops` group).
   NODE` sends a UTF-8 text file as VM SENDFILE does (NETDATA on a punch
   file; each line one record, CP037). The CMS name and type come from
   `name.ext` (1-8 each, upper case) or `--as NAME TYPE`.
+- The file is RECFM V unless `--recfm F` is given: then each line is padded
+  with blanks to `--lrecl N` (default 80), and a longer line refuses the
+  whole file. `--lrecl` without `--recfm F` is an error.
 - The file waits in the outbox until the partner completes it (C0); a
   refused file (B0) is offered again after 5 minutes, a broken connection
   offers it again after the next signon. `njord queue` lists the caller's

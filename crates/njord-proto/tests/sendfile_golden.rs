@@ -133,6 +133,7 @@ fn rebuilds_rscs_files() {
                     sent_stck: ji.entered_stck,
                     changed: r2.first_text(0x1021).unwrap()[..14].to_string(),
                     records: u.records.clone(),
+                    fixed: None,
                     style: Default::default(),
                 };
                 let ours = f.cards();
@@ -164,4 +165,62 @@ fn rebuilds_rscs_files() {
     }
     assert!(checked > 0, "captures hold no RSCS file");
     eprintln!("{checked} RSCS files rebuilt");
+}
+
+/// The same for an F 80 file from CMS SENDFILE, kept as a njordd spool file
+/// (per record RCB, SRCB, u16 length, data).
+#[test]
+fn rebuild_fixed_file() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/captures/spool-samples/dearn-f80/0040.rec"
+    );
+    let Ok(b) = std::fs::read(path) else {
+        eprintln!("no {path}, skipped");
+        return;
+    };
+    let mut cards = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let l = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+        if b[i + 1] == 0x80 {
+            // Length byte, then the card.
+            cards.push(b[i + 5..i + 4 + l].to_vec());
+        }
+        i += 4 + l;
+    }
+    let u = netdata::unpack(&cards).unwrap();
+    let r1 = u.header().unwrap();
+    let r2 = u.controls.iter().find(|c| c.name == "INMR02").unwrap();
+    let dsn = u.dsname();
+    let f = SendFile {
+        job_id: 0,
+        from_node: r1.first_text(key::FROM_NODE).unwrap(),
+        from_user: r1.first_text(key::FROM_USER).unwrap(),
+        to_node: r1.first_text(key::TO_NODE).unwrap(),
+        to_user: r1.first_text(key::TO_USER).unwrap(),
+        file_mode: dsn[0].clone(),
+        file_name: dsn[1].clone(),
+        file_type: dsn[2].clone(),
+        mode_number: r2.first_text(0x102D).unwrap(),
+        sent: r1.first_text(key::FROM_TIME).unwrap()[..14].to_string(),
+        sent_stck: 0,
+        changed: r2.first_text(0x1021).unwrap()[..14].to_string(),
+        // Without the padding, to see it put back.
+        records: u
+            .records
+            .iter()
+            .map(|r| {
+                let n = r.iter().rposition(|&c| c != 0x40).map_or(1, |p| p + 1);
+                r[..n].to_vec()
+            })
+            .collect(),
+        fixed: Some(80),
+        style: Default::default(),
+    };
+    let (a, b) = (f.cards().concat(), cards.concat());
+    assert_eq!(a.len(), b.len(), "length");
+    if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
+        panic!("NETDATA differs at stream byte {i}");
+    }
 }

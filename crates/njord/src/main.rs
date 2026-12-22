@@ -24,8 +24,8 @@ usage: njord [--socket PATH] [--json] COMMAND ...
   receive ID [-o FILE]       take a file: write it as text (NETDATA unpacked)
                              to FILE (default name.type) and purge it
   purge ID                   delete a file
-  sendfile FILE USER@NODE [--as NAME TYPE]
-  sendfile FILE [TO] USER AT NODE [--as NAME TYPE]
+  sendfile FILE USER@NODE [--as NAME TYPE] [--recfm F|V] [--lrecl N]
+  sendfile FILE [TO] USER AT NODE [--as NAME TYPE] [--recfm F|V] [--lrecl N]
                              send a text file as VM SENDFILE does (NETDATA);
                              CMS name and type default to FILE's name.ext
   queue                      your files waiting to be sent
@@ -423,9 +423,58 @@ fn cms_names(path: &str) -> Option<(String, String)> {
     (ok(n) && ok(t)).then(|| (n.to_uppercase(), t.to_uppercase()))
 }
 
+/// The options after `sendfile FILE USER@NODE`, in any order.
+#[derive(Debug, Default, PartialEq)]
+struct SendOpts {
+    names: Option<(String, String)>,
+    /// Fixed record length; None for RECFM V.
+    lrecl: Option<u32>,
+}
+
+impl SendOpts {
+    fn parse(mut rest: &[&str]) -> Option<Self> {
+        let mut names = None;
+        let mut fixed = None;
+        let mut lrecl = None;
+        loop {
+            rest = match rest {
+                [] => break,
+                ["--as", n, t, r @ ..] => {
+                    names = Some((n.to_uppercase(), t.to_uppercase()));
+                    r
+                }
+                ["--recfm", f, r @ ..] => {
+                    fixed = Some(match f.to_uppercase().as_str() {
+                        "F" => true,
+                        "V" => false,
+                        _ => return None,
+                    });
+                    r
+                }
+                ["--lrecl", n, r @ ..] => {
+                    lrecl = Some(n.parse().ok()?);
+                    r
+                }
+                _ => return None,
+            };
+        }
+        let lrecl = match (fixed, lrecl) {
+            (Some(true), l) => Some(l.unwrap_or(80)),
+            // A length without RECFM F has no meaning.
+            (_, Some(_)) => return None,
+            _ => None,
+        };
+        Some(Self { names, lrecl })
+    }
+}
+
 fn sendfile(o: &Opts, file: &str, to: &str, rest: &[&str]) -> ExitCode {
-    let (name, ftype) = match rest {
-        [] => match cms_names(file) {
+    let Some(opts) = SendOpts::parse(rest) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(64);
+    };
+    let (name, ftype) = match opts.names {
+        None => match cms_names(file) {
             Some(nt) => nt,
             None => {
                 eprintln!(
@@ -434,11 +483,7 @@ fn sendfile(o: &Opts, file: &str, to: &str, rest: &[&str]) -> ExitCode {
                 return ExitCode::from(64);
             }
         },
-        ["--as", n, t] => (n.to_uppercase(), t.to_uppercase()),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(64);
-        }
+        Some(nt) => nt,
     };
     let bytes = match std::fs::read(file) {
         Ok(b) => b,
@@ -461,7 +506,7 @@ fn sendfile(o: &Opts, file: &str, to: &str, rest: &[&str]) -> ExitCode {
         .map(|t| humantime::format_rfc3339_seconds(t).to_string());
     match o
         .client
-        .send_file(to, &name, &ftype, &lines, changed.as_deref())
+        .send_file_as(to, &name, &ftype, &lines, changed.as_deref(), opts.lrecl)
     {
         Ok(v) => {
             print(o.json, &v, |v| {
@@ -672,6 +717,32 @@ fn listen(o: &Opts, exec: Option<&str>) -> ExitCode {
                 eprintln!("njord: event stream: {e}");
                 return ExitCode::from(1);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sendfile_options() {
+        let p = |a: &[&str]| SendOpts::parse(a);
+        let names = Some(("A".to_string(), "B".to_string()));
+        assert_eq!(p(&[]), Some(SendOpts::default()));
+        assert_eq!(p(&["--recfm", "f"]).unwrap().lrecl, Some(80));
+        assert_eq!(p(&["--recfm", "V"]).unwrap().lrecl, None);
+        let all = p(&["--lrecl", "133", "--as", "a", "b", "--recfm", "F"]).unwrap();
+        assert_eq!((all.names, all.lrecl), (names, Some(133)));
+        for bad in [
+            &["--lrecl", "80"][..],
+            &["--recfm", "V", "--lrecl", "80"],
+            &["--recfm", "U"],
+            &["--recfm"],
+            &["--recfm", "F", "--lrecl", "x"],
+            &["--as", "A"],
+        ] {
+            assert_eq!(p(bad), None, "{bad:?}");
         }
     }
 }
