@@ -340,7 +340,9 @@ impl NjeBuffer {
             if b[i] == rcb::EOB {
                 eob = true;
                 i += 1;
-                if i != b.len() {
+                // RSCS ends its signoff with two (`10 02 90 00 00 F0 C2 00
+                // 00`, DEARN 2026-12-22): zeros carry nothing.
+                if b[i..].iter().any(|&x| x != 0) {
                     return Err(Error::Trailing {
                         what: "NJE buffer after EOB",
                         offset: i,
@@ -421,6 +423,22 @@ mod tests {
         }
     }
 
+    /// The signoff RSCS sends, here after a wrong password: a zero too many
+    /// at the end, bypass BCB, FCS 0.
+    #[test]
+    fn rscs_signoff() {
+        let b = [0x10, 0x02, 0x90, 0x00, 0x00, 0xF0, 0xC2, 0x00, 0x00];
+        let d = NjeBuffer::decode(&b).unwrap();
+        assert_eq!(d.records.len(), 1);
+        assert_eq!(
+            d.records[0].record_type(),
+            Some(RecordType::Nccr(nccr_srcb::SIGNOFF))
+        );
+        let mut junk = b.to_vec();
+        junk[8] = 1;
+        assert!(NjeBuffer::decode(&junk).is_err());
+    }
+
     #[test]
     fn stream_control_buffer() {
         // Observed request to initiate SYSOUT stream 1.
@@ -474,6 +492,6 @@ mod tests {
     fn rejects() {
         assert!(NjeBuffer::decode(&[0x10, 0x02, 0x80, 0x8F, 0xCF, 0x91, 0x00]).is_err());
         assert!(NjeBuffer::decode(&[0x10, 0x02, 0x80, 0x8F, 0xCF, 0x9A, 0x80, 0xC5, 1]).is_err());
-        assert!(NjeBuffer::decode(&[0x10, 0x02, 0x80, 0x8F, 0xCF, 0x00, 0x00]).is_err());
+        assert!(NjeBuffer::decode(&[0x10, 0x02, 0x80, 0x8F, 0xCF, 0x00, 0x01]).is_err());
     }
 }

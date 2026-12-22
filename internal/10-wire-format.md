@@ -294,7 +294,9 @@ the capture has it at **3** in both `[cap-b 14:55:21]`. Use 3.
 
 **Passwords.** EBCDIC, padded with blanks; blanks mean none. The spec
 names no answer to a wrong one. NJE38 ends its link task; njord sends a
-signoff (B) in place of the J and closes. Not yet seen live with RSCS.
+signoff (B) in place of the J and closes. RSCS (DEARN, 2026-12-22) does
+the same, for a wrong and for a missing line or node password:
+`10 02 90 00 00 F0 C2 00 00` instead of the J, one zero more than needed.
 
 ### 5.2 Response signon (J)
 

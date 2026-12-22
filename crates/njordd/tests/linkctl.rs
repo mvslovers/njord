@@ -343,3 +343,47 @@ async fn drain_finishes_the_stream_in_flight() {
     stop.send(true).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A partner without the password is refused, and calls right after that
+/// are held back, so a partner that redials at once does not loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_signon_holds_back_the_next_call() {
+    let port = free_port();
+    let cfg = Config::parse(&format!(
+        r#"
+        [node]
+        name = "NJTEST"
+        listen = "127.0.0.1:{port}"
+
+        [users]
+        terminals = false
+
+        [[link]]
+        name = "PEER"
+        allow_from = ["127.0.0.1"]
+        stopped_nak_secs = 1
+        require_line_password = "SECRET"
+        "#
+    ))
+    .unwrap();
+    let status = Registry::default();
+    let (stop, stop_rx) = watch::channel(false);
+    tokio::spawn(njordd::run(cfg, status.clone(), stop_rx));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Peer::connect waits for the signon, which does not come.
+    let p = tokio::spawn(Peer::connect(port, "PEER", "NJTEST"));
+    wait_for("signon refused", || {
+        status
+            .get("PEER")
+            .and_then(|s| s.last_down)
+            .is_some_and(|d| d.contains("partner sent no line password"))
+    })
+    .await;
+    p.abort();
+    let t = Instant::now();
+    assert_eq!(open(port).await, (Kind::Nak, control::reason::TEMPORARY));
+    assert!(t.elapsed() >= Duration::from_millis(900), "NAK not delayed");
+    // After that time a call is taken again.
+    assert_eq!(open(port).await.0, Kind::Ack);
+    stop.send(true).unwrap();
+}

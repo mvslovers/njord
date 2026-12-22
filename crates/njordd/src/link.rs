@@ -182,6 +182,8 @@ pub async fn run(
     let max = Duration::from_secs(ctx.link.retry_max_secs);
     let mut backoff = min;
     let mut next_dial = Instant::now();
+    // After a refused signon no connection is taken for a while.
+    let mut hold_until: Option<Instant> = None;
     info!(link = %ctx.link.name, connect = ?ctx.link.connect, mode = ?ctx.mode(), "link started");
     loop {
         if *stop.borrow() {
@@ -196,14 +198,16 @@ pub async fn run(
         let outcome = tokio::select! {
             _ = sleep_until(next_dial), if can_dial => dial(&mut ctx, &mut sending, &mut inbound, &mut stop).await,
             Some(inb) = inbound.recv() => {
-                if active {
+                let refused = hold_until.is_some_and(|t| Instant::now() < t);
+                if active && !refused {
                     Some(serve(&mut ctx, &mut sending, inb, &mut inbound, &mut stop).await)
                 } else {
                     // Spec: NAK 04, temporary, retry later `[Z p.210]`.
                     // Some partners (RSCS on DEARN) redial at once; the
                     // NAK is held back so they do not loop. Held in its
                     // own task, the link still answers start and stop.
-                    info!(link = %ctx.link.name, peer = %inb.peer, "link stopped, inbound OPEN refused");
+                    let why = if active { "signon refused lately" } else { "link stopped" };
+                    info!(link = %ctx.link.name, peer = %inb.peer, "{why}, inbound OPEN refused");
                     let delay = Duration::from_secs(ctx.link.stopped_nak_secs);
                     let name = ctx.link.name.clone();
                     tokio::spawn(async move {
@@ -222,6 +226,7 @@ pub async fn run(
                         if m == Mode::Active {
                             backoff = min;
                             next_dial = Instant::now();
+                            hold_until = None;
                         }
                     }
                 }
@@ -247,6 +252,7 @@ pub async fn run(
         } else {
             if matches!(down, Down::Session(CloseReason::SignonRefused(_))) {
                 warn!(link = %ctx.link.name, reason = %down, "signon refused");
+                hold_until = Some(Instant::now() + Duration::from_secs(ctx.link.stopped_nak_secs));
             } else {
                 info!(link = %ctx.link.name, reason = %down, "connection attempt ended");
             }

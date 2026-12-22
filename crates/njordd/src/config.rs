@@ -227,7 +227,8 @@ pub struct Link {
     pub retry_min_secs: u64,
     #[serde(default = "default_retry_max")]
     pub retry_max_secs: u64,
-    /// While the link is stopped, hold an incoming OPEN this many seconds
+    /// While the link is stopped, or this long after a refused signon
+    /// (wrong password), hold an incoming OPEN this many seconds
     /// before the NAK, so that a partner that redials at once does not
     /// loop.
     #[serde(default = "default_stopped_nak")]

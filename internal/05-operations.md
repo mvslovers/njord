@@ -55,7 +55,8 @@ offers (B0), then signs off and leaves the link stopped. Operators only.
 `njord links` shows `stopped` and `draining`. Files for a stopped link
 wait in the outbox.
 
-The NAK for a stopped link comes `stopped_nak_secs` (link setting,
+The NAK for a stopped link, and for a call within the same time after a
+signon refused for its password, comes `stopped_nak_secs` (link setting,
 default 10) after the OPEN. RSCS on DEARN redials at once after NAK 04,
 about five times a second (seen 2026-12-22); the delay keeps that to one
 attempt per interval. NJE38 backs off by itself (5, 10, 20, 40, then 60 s).
@@ -209,8 +210,13 @@ guide and source (DRNMIG3A runs v2.3.0).
   `require_line_password` and `require_node_password` (`TLPASS`,
   `TNPASS`). 1 to 8 characters, folded to upper case. A
   wrong or missing one ends the signon with a signoff before our own
-  passwords go out (if we answer the signon), `WARN signon refused` says
-  which one was wrong, and the usual retry delays apply. NJE sends them in
+  passwords go out (if we answer the signon), and `WARN signon refused`
+  says which one was wrong. Tested with RSCS on DEARN (2026-12-22). RSCS
+  refuses the same way: message `Incorrect password received on link`, a
+  signoff, and it **deactivates the link**, which then needs a `START`
+  there. When njord refuses, RSCS calls again at once, twice a second;
+  njord then holds its calls for `stopped_nak_secs`.
+  On RSCS the passwords go on the `PARM` statement; `#` continues a line. NJE sends them in
   clear text: they keep out mistakes and casual visitors, not someone who
   reads the line; keep `allow_from` too. Passwords do not appear in logs,
   config errors or traces (`5C` there); njordd warns if other users can
