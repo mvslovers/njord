@@ -23,6 +23,7 @@ One binary `njord`, with subcommands. Short names (`tell`, `sendfile`,
 | `njord tell USER@NODE text…` | TELL | Send a message |
 | `njord cmd NODE 'Q SYS'` | SMSG RSCS CMD | Command to a node, prints the replies. The text is sent in upper case, as CMS does (RSCS rejects `q sys`). Stops 3 s after the last reply (at most 30 s); `--wait N` waits the full N s |
 | `njord sendfile FILE USER@NODE` | SENDFILE | Send a file; `--class`, `--name NAME.TYPE`, `--print`/`--punch`, `--netdata`, `--codepage` |
+| `njord submit FILE NODE` | SUBMIT | Send a job (at most 80 columns, CP037) to run on another node. The output comes back as files. Who may run what is for that node to decide; the job names the real Unix user. Exit code 2 if there is no route, the link has `jobs = false`, or the node is our own |
 | `njord rdrlist` / `njord list` | RDRLIST | Show own inbox |
 | `njord peek ID` | PEEK | View a file without taking it |
 | `njord receive ID [-o FILE]` | RECEIVE | Take a file (NETDATA is unpacked) |
@@ -39,7 +40,7 @@ All commands: `--json` for scripts, meaningful exit codes (0 ok, 1 error,
 2 unknown destination, 3 timeout …).
 
 Status (2026-12-02): built are `tell`, `cmd`, `sendfile` (`--as NAME
-TYPE` only), `rdrlist`, `peek`, `receive`, `purge`, `listen`, `links`,
+TYPE` only), `submit` (2026-12-24), `rdrlist`, `peek`, `receive`, `purge`, `listen`, `links`,
 `routes`, `status`, and besides the table `messages`, `set msg`, `queue`,
 `cancel`; `--json`; exit codes 0, 1, 2 (422 from the API), 3, 4 (no
 daemon), 64 (usage). Not built: `transfer`, `link start|stop|drain`,

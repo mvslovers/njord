@@ -38,6 +38,7 @@ link `active`.
 | `POST /v1/commands` | Command to a node: `{node, text}`. Immediate response with `request_id`; replies arrive as events. A command to our own node is answered by njord itself (as RSCS does for `SMSG RSCS CMD <own node>`), with the same `command.reply` events; nothing goes out on a link |
 | `GET /v1/commands/{id}` | Replies collected for a command so far |
 | `POST /v1/files` | Send a text file as VM SENDFILE (NETDATA punch): `{to: "USER@NODE", name, ftype, lines: [...], changed?: RFC 3339, recfm?: "F"\|"V", lrecl?: N}` (default V; F pads to `lrecl`, default 80, and answers 400 if a line is longer); returns `{id, link}`. Queued in `<spool_dir>/out/` until the partner completes it (C0). For a user on our own node it goes straight into the spool and returns `{id, local: true}`; an unknown login gives 422. A request may have up to 64 MB (413 above). Print/raw formats: not yet |
+| `POST /v1/jobs` | Send a job (SYSIN): `{node, lines: [...]}`, at most 80 characters per line; returns `{id, link, job_name}`. 400 for a bad deck, 422 without a route, for a link with `jobs = false` and for our own node. Queued like a file; `device` is `job` |
 | `GET /v1/outbox` | Queued files (own; operators all) |
 | `DELETE /v1/outbox/{id}` | Take a file out of the queue (a transfer already running still completes) |
 | `GET /v1/spool` | The caller's incoming files; operators `?user=USER` or `?user=*` |

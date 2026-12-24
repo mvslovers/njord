@@ -28,6 +28,11 @@ fn start(port: u16, socket: &std::path::Path) -> watch::Sender<bool> {
         [[link]]
         name = "PEER"
         allow_from = ["127.0.0.1"]
+
+        [[link]]
+        name = "NOJOBS"
+        allow_from = ["127.0.0.1"]
+        jobs = false
         "#,
         spool.display(),
         socket.display()
@@ -691,6 +696,93 @@ async fn command_to_own_node_answered_here() {
     // Nothing went out to the partner.
     p.pump(Duration::from_millis(300)).await;
     assert!(p.replies.is_empty(), "{:?}", p.replies.len());
+
+    stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `njord submit`: a job goes out on a SYSIN stream, naming the local user;
+/// what cannot be a job, or cannot go there, is refused at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn job_goes_out() {
+    if me().is_empty() || me().len() > 8 {
+        eprintln!("SKIPPED: login not usable as NJE user");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("njord-apij-{}", std::process::id()));
+    let socket = dir.join("njord.sock");
+    let port = free_port();
+    let stop = start(port, &socket);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let client = njord_client::Client::new(&socket);
+    let submit = |node: &'static str, lines: &[&str]| {
+        let c = client.clone();
+        let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        tokio::task::spawn_blocking(move || c.submit(node, &lines))
+    };
+    let deck = ["//TESTA JOB (1),CLASS=A   ", "//S EXEC PGM=IEFBR14", ""];
+    let long = "x".repeat(81);
+    for (node, lines, status) in [
+        ("PEER", &[][..], 400),
+        ("PEER", &["", "  "][..], 400),
+        ("PEER", &["//A JOB", long.as_str()][..], 400),
+        ("PEER", &["//A JOB", "\tEXEC"][..], 400),
+        ("PEER", &["//A JOB", "// €"][..], 400),
+        ("TOOLONGNAME", &deck[..], 400),
+        ("NOWHERE", &deck[..], 422),
+        ("NJTEST", &deck[..], 422),
+        ("NOJOBS", &deck[..], 422),
+    ] {
+        let r = submit(node, lines).await.unwrap();
+        assert!(
+            matches!(&r, Err(njord_client::Error::Api { status: s, .. }) if *s == status),
+            "{node} {lines:?}: {r:?}"
+        );
+    }
+
+    let v = submit("peer", &deck).await.unwrap().unwrap();
+    assert_eq!(
+        (&v["link"], &v["job_name"]),
+        (&"PEER".into(), &"TESTA".into())
+    );
+    let id = v["id"].as_u64().unwrap() as u32;
+    let c = client.clone();
+    let q = tokio::task::spawn_blocking(move || c.outbox().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(q["files"][0]["device"], "job");
+    assert_eq!(q["files"][0]["to_node"], "PEER");
+
+    let mut p = Peer::connect(port, "PEER", "NJTEST").await;
+    let e = p
+        .wait_event(|e| matches!(e, njordd::session::Event::FileReceived { .. }))
+        .await;
+    let njordd::session::Event::FileReceived {
+        stream_rcb,
+        records,
+    } = e
+    else {
+        unreachable!()
+    };
+    assert_eq!(stream_rcb, 0x98);
+    let job = njord_proto::job::Job::from_records(&records).unwrap();
+    let ji = job.info();
+    let us = ("NJTEST".to_string(), me());
+    assert_eq!((ji.job_id, ji.job_name.as_str()), (id, "TESTA"));
+    assert_eq!((ji.exec_node.as_str(), ji.exec_user.as_str()), ("PEER", ""));
+    assert_eq!((ji.origin_node, ji.origin_user), us);
+    assert_eq!((ji.print_node, ji.print_user), us);
+    assert_eq!((ji.punch_node, ji.punch_user), us);
+    let cards: Vec<String> = job
+        .cards
+        .iter()
+        .map(|c| {
+            assert_eq!(c.data.len(), 80);
+            njord_proto::ebcdic::decode(&c.data).trim_end().to_string()
+        })
+        .collect();
+    assert_eq!(cards, deck.map(str::trim_end));
 
     stop.send(true).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;

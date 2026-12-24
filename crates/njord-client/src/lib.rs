@@ -330,6 +330,12 @@ impl Client {
         self.json("POST", "/v1/files", Some(&body))
     }
 
+    /// Send a job to `node`: text lines of at most 80 characters.
+    pub fn submit(&self, node: &str, lines: &[String]) -> Result<Value> {
+        let body = serde_json::json!({ "node": node, "lines": lines });
+        self.json("POST", "/v1/jobs", Some(&body))
+    }
+
     /// Files waiting to be sent (own, or all for operators).
     pub fn outbox(&self) -> Result<Value> {
         self.json("GET", "/v1/outbox", None)

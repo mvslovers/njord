@@ -18,7 +18,7 @@ pub const CARD: usize = 80;
 /// Stream RCB: SYSOUT stream 1, the only one njord uses.
 pub const STREAM: u8 = 0x99;
 /// Largest header segment, as RSCS splits its 300-byte DSH `[cap]`.
-const HEADER_SEGMENT: usize = 256;
+pub(crate) const HEADER_SEGMENT: usize = 256;
 
 /// NETDATA text unit keys used only when sending, named as in the values
 /// RSCS sends `[cap]`.
@@ -110,25 +110,36 @@ fn text(s: &str, n: usize) -> Vec<u8> {
 
 /// Section body (without its 4-byte prefix) of `len` bytes in all, zeros,
 /// with fields written at their spec offsets (which count the prefix).
-struct Body(Vec<u8>);
+pub(crate) struct Body(Vec<u8>);
 
 impl Body {
-    fn new(len: usize) -> Self {
+    pub(crate) fn new(len: usize) -> Self {
         Body(vec![0; len - 4])
     }
-    fn put(&mut self, off: usize, b: &[u8]) -> &mut Self {
+    pub(crate) fn put(&mut self, off: usize, b: &[u8]) -> &mut Self {
         self.0[off - 4..off - 4 + b.len()].copy_from_slice(b);
         self
     }
-    fn text(&mut self, off: usize, s: &str, n: usize) -> &mut Self {
+    pub(crate) fn text(&mut self, off: usize, s: &str, n: usize) -> &mut Self {
         self.put(off, &text(s, n))
     }
-    fn section(&self, kind: u8) -> Section {
+    pub(crate) fn section(&self, kind: u8) -> Section {
         Section {
             kind,
             modifier: 0,
             body: self.0.clone(),
         }
+    }
+}
+
+/// Job trailer: general section `[Z p.119]`.
+pub(crate) fn trailer(class: &str, cards: u32) -> Header {
+    let mut b = Body::new(0x2C);
+    b.text(0x05, class, 1)
+        .put(0x20, &cards.to_be_bytes()) // NJTGACRD
+        .put(0x28, &[7, 7, 7, 7]);
+    Header {
+        sections: vec![b.section(0)],
     }
 }
 
@@ -277,15 +288,8 @@ impl SendFile {
         }
     }
 
-    /// Job trailer: general section `[Z p.119]`.
     pub fn job_trailer(&self, cards: u32) -> Header {
-        let mut b = Body::new(0x2C);
-        b.text(0x05, &self.style.class, 1)
-            .put(0x20, &cards.to_be_bytes()) // NJTGACRD
-            .put(0x28, &[7, 7, 7, 7]);
-        Header {
-            sections: vec![b.section(0)],
-        }
+        trailer(&self.style.class, cards)
     }
 
     /// All records of the stream, job header to job trailer, without the

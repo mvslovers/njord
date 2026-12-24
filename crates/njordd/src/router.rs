@@ -90,9 +90,10 @@ pub enum Request {
         reply: oneshot::Sender<Result<Vec<StoredMessage>, String>>,
     },
     /// The link a file for `node` goes out on, and the way to tell that
-    /// link a file is queued.
+    /// link a file is queued. `job`: the file is a job.
     RouteFile {
         node: String,
+        job: bool,
         reply: oneshot::Sender<Result<(String, mpsc::Sender<()>), String>>,
     },
     /// A file a local user sent to a local user, already in the spool.
@@ -1161,12 +1162,15 @@ impl Router {
             Request::Snapshot { reply } => {
                 let _ = reply.send(self.snapshot());
             }
-            Request::RouteFile { node, reply } => {
+            Request::RouteFile { node, job, reply } => {
                 let res = if node == self.node {
                     Err(format!("{node} is this node, not a route"))
                 } else {
                     match self.snapshot().route(&node) {
                         None => Err(format!("Location {node} is not defined")),
+                        Some((link, _)) if job && self.no_jobs.contains(&link) => {
+                            Err(format!("link {link} takes no jobs (jobs = false)"))
+                        }
                         Some((link, _)) => self
                             .kick_tx
                             .get(&link)

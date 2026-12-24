@@ -619,6 +619,15 @@ byte for byte; the headers match except for the fields listed below.
 Abnormal end, reason codes, MRTS/LRTS: `[Z p.165-167]`; v1 implements LRTS
 (no MRTS flag offered).
 
+### 7.6 Sending a job (`njord submit`)
+
+Built as RSCS on DEARN sends one (7.1, five captured jobs) and equal to it
+byte by byte, except for: `NJHGFLG1` 0 (RSCS sets reserved bit `08`),
+`NJHGORGQ` 0 (RSCS 01), `NJHGROOM` blanks, no trailer section `89`.
+`NJHGJNAM` is the name on the JOB card, or the user if the first card is
+not one (RSCS: `RSCSnnnn`). `NJHGICRD` and `NJTGACRD` are the card count.
+Print and punch destination: the sending user.
+
 ## 8. Idle, keepalive, teardown
 
 - On BSC/CTC the spec expects a null buffer every 1–2 s when idle, unless

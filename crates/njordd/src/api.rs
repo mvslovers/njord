@@ -677,9 +677,13 @@ async fn post_file(
     } else {
         let node = to_node.clone();
         Some(
-            ask(&st, |reply| Request::RouteFile { node, reply })
-                .await?
-                .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?,
+            ask(&st, |reply| Request::RouteFile {
+                node,
+                job: false,
+                reply,
+            })
+            .await?
+            .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?,
         )
     };
     // Whole seconds, as RSCS stamps a file `[cap]`.
@@ -750,6 +754,108 @@ async fn post_file(
     );
     let _ = kick.try_send(()); // full: the link is told already
     Ok(Json(serde_json::json!({ "id": meta.id, "link": link })).into_response())
+}
+
+#[derive(Deserialize)]
+struct JobIn {
+    /// The node the job is to run on.
+    node: String,
+    /// The cards as text lines, at most 80 characters each (CP037).
+    lines: Vec<String>,
+}
+
+/// Cards of a job in EBCDIC, without the padding.
+fn job_cards(lines: &[String]) -> Result<Vec<Vec<u8>>, ApiError> {
+    use njord_proto::sendfile::CARD;
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return Err(ApiError::bad("the job is empty"));
+    }
+    for (i, l) in lines.iter().enumerate() {
+        let n = i + 1;
+        if l.contains('\t') {
+            return Err(ApiError::bad(&format!("line {n} has a tab; use blanks")));
+        }
+        if l.chars().any(|c| c.is_control() || c as u32 > 0xFF) {
+            return Err(ApiError::bad(&format!(
+                "line {n} has characters outside CP037 (Latin-1)"
+            )));
+        }
+        // Blanks beyond column 80 carry nothing.
+        let len = l.trim_end_matches(' ').chars().count();
+        if len > CARD {
+            return Err(ApiError::bad(&format!(
+                "line {n} has {len} characters, a card has {CARD}"
+            )));
+        }
+    }
+    Ok(lines
+        .iter()
+        .map(|l| njord_proto::ebcdic::encode(l.trim_end_matches(' ')))
+        .collect())
+}
+
+/// Send a job to another node. Who may run what there is for that node to
+/// decide; njord names the real local user.
+async fn post_job(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Json(j): Json<JobIn>,
+) -> Result<Response, ApiError> {
+    let from_user = who(&st, peer.uid)?.user;
+    let outbox = st
+        .outbox
+        .clone()
+        .ok_or_else(|| ApiError::unavailable("no spool_dir configured"))?;
+    let to_node = node_name(&j.node)?;
+    let cards = job_cards(&j.lines)?;
+    let unprocessable = |e: String| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e);
+    if to_node == st.node {
+        return Err(unprocessable(format!(
+            "{to_node} is this node, and njord runs no jobs"
+        )));
+    }
+    let node = to_node.clone();
+    let (link, kick) = ask(&st, |reply| Request::RouteFile {
+        node,
+        job: true,
+        reply,
+    })
+    .await?
+    .map_err(unprocessable)?;
+    let mut job = njord_proto::submit::SubmitJob {
+        job_id: 0,
+        from_node: st.node.clone(),
+        from_user: from_user.clone(),
+        to_node,
+        job_name: njord_proto::submit::job_name(&j.lines[0]).unwrap_or_else(|| from_user.clone()),
+        sent_stck: njord_proto::sendfile::unix_micros_to_stck(
+            jiff::Timestamp::now().as_second() * 1_000_000,
+        ),
+        cards,
+    };
+    let l = link.clone();
+    let meta = blocking(move || {
+        outbox.submit(&l, |id| {
+            job.job_id = id as u16;
+            job.records()
+        })
+    })
+    .await?
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    info!(
+        id = meta.id,
+        link,
+        from = %from_user,
+        to = %meta.to_node,
+        job = %meta.job_name,
+        cards = meta.records,
+        "job queued"
+    );
+    let _ = kick.try_send(()); // full: the link is told already
+    Ok(Json(serde_json::json!({
+        "id": meta.id, "link": link, "job_name": meta.job_name,
+    }))
+    .into_response())
 }
 
 /// Whether `w` may see or cancel queued file `m`: their own, or all for
@@ -864,6 +970,10 @@ pub async fn serve(
         .route(
             "/v1/files",
             post(post_file).layer(DefaultBodyLimit::max(FILE_MAX)),
+        )
+        .route(
+            "/v1/jobs",
+            post(post_job).layer(DefaultBodyLimit::max(FILE_MAX)),
         )
         .route("/v1/outbox", get(get_outbox))
         .route("/v1/outbox/{id}", axum::routing::delete(delete_outbox))

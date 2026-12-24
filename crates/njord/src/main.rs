@@ -28,6 +28,8 @@ usage: njord [--socket PATH] [--json] COMMAND ...
   sendfile FILE [TO] USER AT NODE [--as NAME TYPE] [--recfm F|V] [--lrecl N]
                              send a text file as VM SENDFILE does (NETDATA);
                              CMS name and type default to FILE's name.ext
+  submit FILE [TO] NODE      send a job (a deck of at most 80 columns) to run
+                             there; its output comes back to you as files
   queue                      your files waiting to be sent
   cancel ID                  take a file out of the queue before it is sent
   messages [--clear] [--user USER]
@@ -162,6 +164,8 @@ fn main() -> ExitCode {
             sendfile(&o, file, &format!("{user}@{node}"), rest)
         }
         ["sendfile", file, to, rest @ ..] if to.contains('@') => sendfile(&o, file, to, rest),
+        ["submit", file, node] => submit(&o, file, node),
+        ["submit", file, to, node] if to.eq_ignore_ascii_case("to") => submit(&o, file, node),
         ["queue"] => queue(&o),
         ["cancel", id] => with_id(id, |id| {
             simple(&o, o.client.cancel(id), |_| {
@@ -386,16 +390,13 @@ fn rdrlist(o: &Opts, user: Option<&str>) -> ExitCode {
         println!("ID   From              Name     Type     Class Device  Recs Date       Time");
         for f in files {
             let t = f["time"].as_str().unwrap_or("");
+            let (name, ftype) = names(&f);
             println!(
                 "{:04} {:<17} {:<8} {:<8} {:<5} {:<6} {:>5} {} {}{}",
                 f["id"].as_u64().unwrap_or(0),
-                format!(
-                    "{}({})",
-                    f["from_node"].as_str().unwrap_or("?"),
-                    f["from_user"].as_str().unwrap_or("?")
-                ),
-                clean(&f["name"]),
-                clean(&f["ftype"]),
+                place(&f["from_node"], &f["from_user"]),
+                name,
+                ftype,
                 f["class"].as_str().unwrap_or(""),
                 f["device"].as_str().unwrap_or(""),
                 f["records"].as_u64().unwrap_or(0),
@@ -468,6 +469,61 @@ impl SendOpts {
     }
 }
 
+/// The lines of a text file, or the error already printed.
+fn read_lines(file: &str) -> Result<Vec<String>, ExitCode> {
+    let bytes = std::fs::read(file).map_err(|e| {
+        eprintln!("njord: {file}: {e}");
+        ExitCode::from(1)
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        eprintln!("njord: {file}: not UTF-8 text; only text files can be sent");
+        ExitCode::from(1)
+    })?;
+    Ok(text
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect())
+}
+
+fn submit(o: &Opts, file: &str, node: &str) -> ExitCode {
+    let lines = match read_lines(file) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    simple(o, o.client.submit(node, &lines), |v| {
+        println!(
+            "Job {} queued as {:04} for {} on link {}",
+            clean(&v["job_name"]),
+            v["id"].as_u64().unwrap_or(0),
+            node.to_uppercase(),
+            v["link"].as_str().unwrap_or("?")
+        )
+    })
+}
+
+/// Name and type to show for a file. Job output has none (JES2), so its job
+/// name and `JOBnnnn`; a job waiting to be sent is `name JOB`.
+fn names(f: &Value) -> (String, String) {
+    let (name, ftype) = (clean(&f["name"]), clean(&f["ftype"]));
+    let job = clean(&f["job_name"]);
+    if !name.is_empty() || job.is_empty() {
+        return (name, ftype);
+    }
+    if f["device"] == "job" {
+        return (job, "JOB".into());
+    }
+    (job, format!("JOB{:04}", f["job_id"].as_u64().unwrap_or(0)))
+}
+
+/// `NODE(USER)`; a job names no user.
+fn place(node: &Value, user: &Value) -> String {
+    let node = node.as_str().unwrap_or("?");
+    match user.as_str() {
+        Some("") => node.to_string(),
+        u => format!("{node}({})", u.unwrap_or("?")),
+    }
+}
+
 fn sendfile(o: &Opts, file: &str, to: &str, rest: &[&str]) -> ExitCode {
     let Some(opts) = SendOpts::parse(rest) else {
         eprintln!("{USAGE}");
@@ -485,21 +541,10 @@ fn sendfile(o: &Opts, file: &str, to: &str, rest: &[&str]) -> ExitCode {
         },
         Some(nt) => nt,
     };
-    let bytes = match std::fs::read(file) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("njord: {file}: {e}");
-            return ExitCode::from(1);
-        }
+    let lines = match read_lines(file) {
+        Ok(l) => l,
+        Err(e) => return e,
     };
-    let Ok(text) = String::from_utf8(bytes) else {
-        eprintln!("njord: {file}: not UTF-8 text; only text files can be sent");
-        return ExitCode::from(1);
-    };
-    let lines: Vec<String> = text
-        .lines()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-        .collect();
     let changed = std::fs::metadata(file)
         .and_then(|m| m.modified())
         .ok()
@@ -541,16 +586,13 @@ fn queue(o: &Opts) -> ExitCode {
         println!("ID   To                Name     Type     Link     Cards Queued");
         for f in files {
             let t = f["time"].as_str().unwrap_or("");
+            let (name, ftype) = names(&f);
             println!(
                 "{:04} {:<17} {:<8} {:<8} {:<8} {:>5} {} {}",
                 f["id"].as_u64().unwrap_or(0),
-                format!(
-                    "{}({})",
-                    f["to_node"].as_str().unwrap_or("?"),
-                    f["to_user"].as_str().unwrap_or("?")
-                ),
-                clean(&f["name"]),
-                clean(&f["ftype"]),
+                place(&f["to_node"], &f["to_user"]),
+                name,
+                ftype,
                 f["link"].as_str().unwrap_or(""),
                 f["records"].as_u64().unwrap_or(0),
                 t.get(..10).unwrap_or(""),
@@ -574,15 +616,14 @@ fn peek(o: &Opts, id: u32) -> ExitCode {
 /// File name for `receive` without -o: name.type in lower case, as
 /// RECEIVE writes "fn ft" on VM; only safe characters.
 fn default_name(f: &Value, id: u32) -> String {
-    let part = |k: &str| -> String {
-        f[k].as_str()
-            .unwrap_or("")
-            .to_lowercase()
+    let part = |s: String| -> String {
+        s.to_lowercase()
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || "@#$_-".contains(*c))
             .collect()
     };
-    match (part("name"), part("ftype")) {
+    let (name, ftype) = names(f);
+    match (part(name), part(ftype)) {
         (n, t) if !n.is_empty() && !t.is_empty() => format!("{n}.{t}"),
         (n, _) if !n.is_empty() => n,
         _ => format!("file{id:04}"),
