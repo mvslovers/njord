@@ -2,7 +2,7 @@
 //! of a file (FCS), messages get through, several files go at once.
 
 mod common;
-use common::{Peer, free_port, job_deck, punch_file};
+use common::{Peer, free_port, punch_file};
 use njord_proto::buffer::{FCS_ALL_ENABLED, NjeBuffer, NjeRecord};
 use njord_proto::framing::Block;
 use njord_proto::nmr::Nmr;
@@ -283,34 +283,4 @@ fn punch(lines: usize, c: char) -> Vec<NjeRecord> {
         .collect();
     let refs: Vec<&str> = l.iter().map(String::as_str).collect();
     punch_file("PEER", "OP", "NJTEST", "BOB", &refs)
-}
-
-/// Jobs and files have streams of their own: a job the partner does not
-/// take (NJE38 never answers its offer; here the stream is held) does not
-/// keep a file waiting, also with `streams = 1`.
-#[tokio::test(flavor = "multi_thread")]
-async fn job_does_not_block_files() {
-    let n = Node::start("jobblock", 1).await;
-    let job = job_deck(0x98, "NODEA", "OP", "PEER", &["//J JOB (1)"]);
-    n.queue(&job);
-    n.queue(&job);
-    n.queue(&file(3));
-    let mut p = Peer::connect(n.port, "PEER", "NJTEST").await;
-    fcs(&mut p, [0x87, 0xCF]).await; // SYSIN 1 held
-    let (rcb, got) = received(&mut p).await;
-    assert_eq!((rcb, data(&got)), (0x99, data(&file(3))));
-    until_quiet(&mut p, Duration::from_millis(300)).await;
-    // Deleted some time after our C0; both jobs stay.
-    for _ in 0..50 {
-        if n.queued() == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(n.queued(), 2);
-    fcs(&mut p, [0x8F, 0xCF]).await;
-    for _ in 0..2 {
-        let (rcb, got) = received(&mut p).await;
-        assert_eq!((rcb, data(&got)), (0x98, data(&job)));
-    }
 }

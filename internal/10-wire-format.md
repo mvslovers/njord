@@ -431,6 +431,11 @@ are relative to the section start.
   RSCS on DRNMIG1A grants `98` and JES2 on DRNMIG3B behind it ran the job
   and sent the output back (2026-12-24). NJE38 on DRNMIG3A answers `90 98`
   with nothing at all, neither `A0` nor `B0`.
+- **Several data sets in one file**: JES2 sends a job's output as one
+  file with a data set header per data set. NJE38 (DRNMIG3A, 2026-12-24)
+  granted the stream, kept a file with 15 records, as many as the first of
+  the three data sets has, and then sent neither `C0` nor `B0`. RSCS on
+  DEARN completes such files.
 
 ### 7.2 Data records `[Z p.161]`
 

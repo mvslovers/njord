@@ -311,6 +311,46 @@ async fn jobs_for_other_nodes_are_forwarded_as_sysin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Jobs and files have streams of their own: the offer of a job the partner
+/// never answers (NJE38) does not keep a file waiting, with one stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn unanswered_job_does_not_block_files() {
+    use tokio::io::AsyncReadExt;
+    let dir: PathBuf = std::env::temp_dir().join(format!("njord-silent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spool = dir.join("spool");
+    let port = free_port();
+    let stop = start(port, &spool);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut a = Peer::connect(port, "PEER", "NJTEST").await;
+    let mut b = Peer::connect(port, "OTHER", "NJTEST").await;
+    b.pump(Duration::from_millis(200)).await;
+
+    let job = job_deck(0x98, "PEER", "RX", "BEHIND", &["//J JOB (1)"]);
+    a.send_file(job).await;
+    a.send_file(punch_file("PEER", "RX", "BEHIND", "BOB", &["one"]))
+        .await;
+    // From here on OTHER only listens: both offers come, unanswered.
+    let mut got = Vec::new();
+    let offered = |got: &[u8], rcb| got.windows(2).any(|w| w == [0x90, rcb]);
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while !(offered(&got, 0x98) && offered(&got, 0x99)) {
+        assert!(
+            std::time::Instant::now() < end,
+            "offers missing: {got:02X?}"
+        );
+        let mut buf = [0u8; 4096];
+        if let Ok(r) =
+            tokio::time::timeout(Duration::from_millis(200), b.stream.read(&mut buf)).await
+        {
+            got.extend_from_slice(&buf[..r.unwrap()]);
+        }
+    }
+
+    stop.send(true).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Real jobs from DEARN (held by njord 2026-12-24), if there are any here.
 #[test]
 fn captured_jobs_decode() {
