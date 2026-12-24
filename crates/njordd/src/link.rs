@@ -125,13 +125,48 @@ struct Outgoing {
     meta: crate::spool::FileMeta,
     /// None only while a piece is read.
     reader: Option<crate::spool::RecordReader>,
+    /// When we asked for the stream; None once the partner granted it.
+    offered: Option<Instant>,
 }
+
+/// An offer without an answer (A0 or B0) for this long is logged, once.
+const UNANSWERED: Duration = Duration::from_secs(60);
 
 /// The files a session is sending, by stream RCB, and those refused lately.
 #[derive(Default)]
 struct Sending {
     current: std::collections::BTreeMap<u8, Outgoing>,
     refused: std::collections::HashMap<u32, Instant>,
+    /// Streams whose offer was logged as unanswered.
+    silent: std::collections::BTreeSet<u8>,
+}
+
+impl Sending {
+    /// How many files of one kind are on the way.
+    fn count(&self, jobs: bool) -> usize {
+        let jobs = |r: &&u8| njord_proto::job::is_sysin(**r) == jobs;
+        self.current.keys().filter(jobs).count()
+    }
+
+    /// The protocol has no time limit for the answer to an offer, so the
+    /// file keeps waiting; the operator should know.
+    fn warn_unanswered(&mut self, link: &str) {
+        for (rcb, o) in &self.current {
+            if o.offered.is_some_and(|t| t.elapsed() >= UNANSWERED) && self.silent.insert(*rcb) {
+                warn!(
+                    link,
+                    id = o.meta.id,
+                    to = format!("{}({})", o.meta.to_node, o.meta.to_user),
+                    "partner does not answer the offer of stream X'{rcb:02X}', {} waits",
+                    if o.meta.is_job() {
+                        "job (a partner that takes no jobs needs `jobs = false`)"
+                    } else {
+                        "file"
+                    }
+                );
+            }
+        }
+    }
 }
 
 fn random_below(max: Duration) -> Duration {
@@ -416,6 +451,7 @@ async fn drive(
     let mut draining = false;
     // Files offered in an earlier session are offered again from the start.
     sending.current.clear();
+    sending.silent.clear();
     let (mut rd, mut wr) = stream.split();
     // Files coming in, by stream RCB, written to the spool as they come.
     let mut receiving = Receiving::new();
@@ -470,6 +506,11 @@ async fn drive(
                     unsent.extend_from_slice(&bytes);
                 }
                 Action::Event(e) => {
+                    if let Event::StreamGranted(r) = e
+                        && let Some(o) = sending.current.get_mut(&r)
+                    {
+                        o.offered = None;
+                    }
                     if matches!(e, Event::Up { .. }) {
                         was_up = true;
                         if let Some(t) = &mut ctx.trace {
@@ -558,6 +599,7 @@ async fn drive(
                 }
             }
             _ = poll.tick() => {
+                sending.warn_unanswered(&ctx.link.name);
                 if !draining {
                     actions = offer_next(ctx, sending, &mut s).await;
                 }
@@ -675,14 +717,21 @@ async fn supply(sending: &mut Sending, s: &mut Session, rcb: u8) -> std::io::Res
     Ok(())
 }
 
-/// Offer the oldest queued files for this link on its free streams.
+/// Offer the oldest queued files for this link on its free streams. Files
+/// (SYSOUT) and jobs (SYSIN) have streams of their own, so one kind never
+/// waits for the other: NJE38 leaves the offer of a job unanswered.
 async fn offer_next(ctx: &mut Ctx, sending: &mut Sending, s: &mut Session) -> Vec<Action> {
     let mut actions = Vec::new();
     let Some(dir) = ctx.node.spool_dir.clone() else {
         return actions;
     };
-    let free = usize::from(ctx.link.streams).saturating_sub(sending.current.len());
-    if !s.is_connected() || free == 0 {
+    let streams = usize::from(ctx.link.streams);
+    let mut free_files = streams.saturating_sub(sending.count(false));
+    let mut free_jobs = match ctx.link.jobs {
+        true => streams.saturating_sub(sending.count(true)),
+        false => 0,
+    };
+    if !s.is_connected() || free_files + free_jobs == 0 {
         return actions;
     }
     let now = Instant::now();
@@ -699,7 +748,15 @@ async fn offer_next(ctx: &mut Ctx, sending: &mut Sending, s: &mut Session) -> Ve
         ob.list()
             .into_iter()
             .filter(|m| m.link == link && !skip.contains(&m.id))
-            .take(free)
+            .filter(|m| {
+                let free = match m.is_job() {
+                    true => &mut free_jobs,
+                    false => &mut free_files,
+                };
+                let take = *free > 0;
+                *free -= usize::from(take);
+                take
+            })
             .map(|m| {
                 let r = ob.reader(m.id);
                 (m, r)
@@ -725,7 +782,7 @@ async fn offer_next(ctx: &mut Ctx, sending: &mut Sending, s: &mut Session) -> Ve
             .map(|n| 0x80 | (n << 4) | kind)
             .find(|r| !s.is_sending(*r) && !sending.current.contains_key(r))
         else {
-            break;
+            continue;
         };
         let Some(a) = s.offer(rcb, std::time::Instant::now()) else {
             break;
@@ -742,6 +799,7 @@ async fn offer_next(ctx: &mut Ctx, sending: &mut Sending, s: &mut Session) -> Ve
             Outgoing {
                 meta,
                 reader: Some(reader),
+                offered: Some(now),
             },
         );
         actions.extend(a);

@@ -32,9 +32,15 @@ fn start(port: u16, spool: &Path) -> watch::Sender<bool> {
         name = "OTHER"
         allow_from = ["127.0.0.1"]
 
+        [[link]]
+        name = "NOJOBS"
+        allow_from = ["127.0.0.1"]
+        jobs = false
+
         [routes]
         default = "PEER"
         BEHIND = "OTHER"
+        MVS = "NOJOBS"
         "#,
         spool.display()
     ))
@@ -273,9 +279,9 @@ async fn jobs_for_other_nodes_are_forwarded_as_sysin() {
     ));
     assert_eq!(receive_on(&mut b).await.0, 0x98);
 
-    // For a node without a route, for this node (njord runs no jobs), and
-    // over max_hops: held, nobody is told.
-    for (n, (to, h)) in [("NOWHERE", 0), ("NJTEST", 0), ("BEHIND", 3)]
+    // For a node without a route, for this node (njord runs no jobs), over
+    // max_hops, and for a link that takes no jobs: held, nobody is told.
+    for (n, (to, h)) in [("NOWHERE", 0), ("NJTEST", 0), ("BEHIND", 3), ("MVS", 0)]
         .into_iter()
         .enumerate()
     {
@@ -294,7 +300,12 @@ async fn jobs_for_other_nodes_are_forwarded_as_sysin() {
             .all(|e| !matches!(e, Event::FileReceived { .. }))
     );
     assert!(ids(&spool, "out").is_empty());
-    assert_eq!(ids(&spool, "files").len(), 3);
+    assert_eq!(ids(&spool, "files").len(), 4);
+
+    // The same link takes files.
+    let file = punch_file("PEER", "RX", "MVS", "BOB", &["one"]);
+    a.send_file(file).await;
+    wait_for("file queued", || ids(&spool, "out").len() == 1).await;
 
     stop.send(true).unwrap();
     let _ = std::fs::remove_dir_all(&dir);

@@ -75,7 +75,14 @@ spool directory; leftovers of a crash are removed at start.
 `streams = N` on a link (1 to 7, default 1) sends up to N files at the same
 time, so a small file does not wait for a big one. Only for partners that
 take several streams; NJE38 has one. Incoming streams are always accepted
-on any number.
+on any number. Jobs (SYSIN) have streams of their own, N as well, so a job
+never keeps a file waiting.
+
+`jobs = false` on a link: the partner takes no jobs, and njord holds jobs
+for it in the spool (WARN). Needed for NJE38: it leaves the offer of a
+SYSIN stream unanswered (DRNMIG3A, 2026-12-24). An offer without an answer
+for a minute is logged once with a WARN; the file goes on waiting, because
+the protocol sets no limit.
 
 ## Spool
 

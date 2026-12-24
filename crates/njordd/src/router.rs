@@ -131,6 +131,8 @@ pub struct Router {
     links: Vec<String>,
     routes: Vec<(String, String)>,
     default_route: Option<String>,
+    /// Links with `jobs = false`.
+    no_jobs: HashSet<String>,
     own: Vec<Command>,
     status: Registry,
     started: Instant,
@@ -173,6 +175,7 @@ impl Router {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             default_route: cfg.routes.get("default").cloned(),
+            no_jobs: no_jobs(cfg),
             own: cfg.commands.clone(),
             status,
             started: Instant::now(),
@@ -515,6 +518,9 @@ impl Router {
         let Some(kick) = self.kick_tx.get(&out).cloned() else {
             return hold(&format!("route names no link ({out})"));
         };
+        if f.is_job() && self.no_jobs.contains(&out) {
+            return hold(&format!("link {out} takes no jobs (jobs = false)"));
+        }
         let Some(dir) = self.spool_dir.clone() else {
             return hold("no spool_dir");
         };
@@ -767,7 +773,11 @@ impl Router {
                 continue;
             }
             match snap.route(&f.to_node) {
-                Some((out, _)) if out != f.link && self.kick_tx.contains_key(&out) => {
+                Some((out, _))
+                    if out != f.link
+                        && self.kick_tx.contains_key(&out)
+                        && !(f.is_job() && self.no_jobs.contains(&out)) =>
+                {
                     info!(
                         id = f.id,
                         out,
@@ -1053,6 +1063,7 @@ impl Router {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         self.default_route = cfg.routes.get("default").cloned();
+        self.no_jobs = no_jobs(&cfg);
         self.own = cfg.commands;
         self.max_hops = cfg.node.max_hops;
         self.hold_days = cfg.node.hold_days;
@@ -1463,6 +1474,11 @@ pub async fn run(
             _ = stop.changed() => break,
         }
     }
+}
+
+fn no_jobs(cfg: &Config) -> HashSet<String> {
+    let l = cfg.links.iter().filter(|l| !l.jobs);
+    l.map(|l| l.name.clone()).collect()
 }
 
 const EXPIRY_CHECK: Duration = Duration::from_secs(600);

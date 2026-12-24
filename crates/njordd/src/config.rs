@@ -243,6 +243,10 @@ pub struct Link {
     /// More than one only if the partner takes it: NJE38 has one stream.
     #[serde(default = "default_streams")]
     pub streams: u8,
+    /// Send jobs (SYSIN) on this link. NJE38 never answers the offer of a
+    /// SYSIN stream; with `false`, jobs for the link are held in the spool.
+    #[serde(default = "default_jobs")]
+    pub jobs: bool,
     /// Line and node password we send in the signon (RSCS on the other
     /// side: `RLPASS`, `RNPASS`). 1-8 characters, upper-cased.
     pub send_line_password: Option<Secret>,
@@ -276,6 +280,9 @@ fn default_retry_max() -> u64 {
 }
 fn default_streams() -> u8 {
     1
+}
+fn default_jobs() -> bool {
+    true
 }
 fn default_stopped_nak() -> u64 {
     10

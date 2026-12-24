@@ -428,6 +428,9 @@ are relative to the section start.
   target is NJH `NJHGXEQN` (offset X'50'), `NJHGXEQU` is binary zeros.
   `NJHGPRTN/PUNN` and `PRTR/PUNR` hold the sender's node and user,
   `NJHGJNAM` is `RSCSnnnn` (not the name on the JOB card).
+  RSCS on DRNMIG1A grants `98` and JES2 on DRNMIG3B behind it ran the job
+  and sent the output back (2026-12-24). NJE38 on DRNMIG3A answers `90 98`
+  with nothing at all, neither `A0` nor `B0`.
 
 ### 7.2 Data records `[Z p.161]`
 
