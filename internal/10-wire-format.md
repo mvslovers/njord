@@ -422,6 +422,13 @@ are relative to the section start.
   `FILE: name type fm ... PAGE nnnnn` with `01` (write, no space), `1B` alone
   (space 3), then each line with `09` (write, space 1).
 
+- **Jobs (SYSIN)**, from RSCS on DEARN (`CP TAG DEV PUNCH node JOB`,
+  2026-12-22 and 12-24): `90 98`, then on stream `98` job header, cards
+  (SRCB `80`, `50` + 80 bytes), job trailer. **No data set header.** The
+  target is NJH `NJHGXEQN` (offset X'50'), `NJHGXEQU` is binary zeros.
+  `NJHGPRTN/PUNN` and `PRTR/PUNR` hold the sender's node and user,
+  `NJHGJNAM` is `RSCSnnnn` (not the name on the JOB card).
+
 ### 7.2 Data records `[Z p.161]`
 
 Every data record starts with a one-byte record length (carriage control

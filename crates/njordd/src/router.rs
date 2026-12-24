@@ -7,6 +7,7 @@ use crate::config::{Command, Config, Users};
 use crate::events::{self, ApiEvent, Events};
 use crate::inbox::{Inbox, StoredMessage};
 use crate::status::Registry;
+use njord_proto::buffer::RecordType;
 use njord_proto::nmr::{Kind, Nmr};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -438,6 +439,15 @@ impl Router {
         let local = f.to_node == self.node;
         if !local {
             self.forward_file(&f, transferred);
+        } else if f.is_job() {
+            // njord runs no jobs, and no user is named in one.
+            warn!(
+                id = f.id,
+                link = %f.link,
+                from = format!("{}({})", f.from_node, f.from_user),
+                job = %f.job_name,
+                "job for this node held in spool: njord runs no jobs"
+            );
         } else {
             let login = self.users.login_for(&f.to_user);
             if nix::unistd::User::from_name(&login)
@@ -470,11 +480,12 @@ impl Router {
     /// in NJHGHOPS and move it into the outbox of the link its route
     /// names. The file is in the spool (and acknowledged to the partner)
     /// already, so whatever goes wrong it stays there, held, with a WARN
-    /// naming the target. Never sent back out of the link it came in on;
-    /// SYSIN (jobs) is not forwarded yet. Nobody is told: an intermediate
+    /// naming the target. Never sent back out of the link it came in on.
+    /// Jobs (SYSIN) go the same way, on a SYSIN stream. Nobody is told: an intermediate
     /// node does not report, the destination node does; only a file the
     /// origin user transferred is `announce`d to them, as RSCS does.
-    /// No route at all: held on `*UNKNOWN`, origin told.
+    /// No route at all: held on `*UNKNOWN`, origin told. A job is held
+    /// without a word: what RSCS says about one has not been seen.
     fn forward_file(&mut self, f: &crate::spool::FileMeta, announce: bool) {
         let hold = |why: &str| {
             warn!(
@@ -495,6 +506,9 @@ impl Router {
             }
             _ => {
                 hold("no route to this node");
+                if f.is_job() {
+                    return;
+                }
                 return self.hold_undeliverable(f, UNKNOWN);
             }
         };
@@ -1470,9 +1484,14 @@ fn copy_to_outbox(
     let mut hops = None;
     loop {
         let (mut records, last) = from.chunk(64 * 1024).map_err(unreadable)?;
-        // SYSOUT streams are RCB X'99'-X'F9', SYSIN X'98'-X'F8' [Z p.155].
-        if records.iter().any(|r| r.rcb & 0x8F != 0x89) {
-            return Err("not a SYSOUT file (jobs are not forwarded yet)".into());
+        // The outbox keeps files for stream 1 of their kind (SYSOUT or
+        // SYSIN); the link picks the stream.
+        for r in &mut records {
+            r.rcb = match RecordType::of(r.rcb, r.srcb) {
+                Some(RecordType::Sysout(_)) => njord_proto::sendfile::STREAM,
+                Some(RecordType::Sysin(_)) => njord_proto::job::SYSIN_STREAM,
+                _ => return Err(format!("record of no file stream (RCB X'{:02X}')", r.rcb)),
+            };
         }
         // The job header is in the first piece.
         if hops.is_none() {
@@ -1482,10 +1501,6 @@ fn copy_to_outbox(
                 return Err(format!("hop count {h} over max_hops {max} (routing loop?)"));
             }
             hops = Some(h);
-        }
-        // The outbox keeps files for stream 1; the link picks the stream.
-        for r in &mut records {
-            r.rcb = njord_proto::sendfile::STREAM;
         }
         to.append(&records).map_err(not_queued)?;
         if last {

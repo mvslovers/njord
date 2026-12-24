@@ -3,7 +3,7 @@
 //! route names.
 
 mod common;
-use common::{Peer, free_port, punch_file};
+use common::{Peer, free_port, job_deck, punch_file};
 use njord_proto::buffer::NjeRecord;
 use njordd::config::Config;
 use njordd::session::Event;
@@ -73,6 +73,11 @@ async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
 
 /// Wait at `p` for an offered file, take it and acknowledge it.
 async fn receive(p: &mut Peer) -> Vec<NjeRecord> {
+    receive_on(p).await.1
+}
+
+/// The same, with the stream it came on.
+async fn receive_on(p: &mut Peer) -> (u8, Vec<NjeRecord>) {
     let end = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         assert!(std::time::Instant::now() < end, "no file offered");
@@ -91,7 +96,7 @@ async fn receive(p: &mut Peer) -> Vec<NjeRecord> {
             };
             let a = p.s.file_stored(stream_rcb, true, std::time::Instant::now());
             p.apply(a).await;
-            return records;
+            return (stream_rcb, records);
         }
     }
 }
@@ -224,4 +229,111 @@ async fn files_for_other_nodes_are_stored_and_forwarded() {
 
     stop.send(true).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Jobs (SYSIN, as RSCS sends them: no data set header, the target in the
+/// job header) go on like files, but on a SYSIN stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_for_other_nodes_are_forwarded_as_sysin() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("njord-fwdjob-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spool = dir.join("spool");
+    let port = free_port();
+    let stop = start(port, &spool);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut a = Peer::connect(port, "PEER", "NJTEST").await;
+    let cards = ["//RXA JOB (1),CLASS=A", "//S EXEC PGM=IEFBR14"];
+
+    let job = job_deck(0x98, "PEER", "RX", "BEHIND", &cards);
+    assert!(matches!(
+        a.send_file(job.clone()).await,
+        Event::StreamComplete(0x98)
+    ));
+    wait_for("job queued for OTHER", || ids(&spool, "out").len() == 1).await;
+    let q = njordd::spool::Spool::outbox(&spool).list().remove(0);
+    assert!(q.is_job() && q.error.is_none());
+    assert_eq!((q.to_node.as_str(), q.link.as_str()), ("BEHIND", "OTHER"));
+    assert_eq!((q.from_node.as_str(), q.from_user.as_str()), ("PEER", "RX"));
+    assert_eq!((q.records, q.class.as_str()), (2, "A"));
+
+    // Every byte as sent, but one more hop, and still SYSIN.
+    let mut b = Peer::connect(port, "OTHER", "NJTEST").await;
+    let (rcb, got) = receive_on(&mut b).await;
+    assert_eq!(rcb, 0x98);
+    assert!(got.iter().all(|r| r.rcb == 0x98));
+    assert_eq!(data(&got), data(&with_hops(job, 1)));
+    wait_for("outbox empty after C0", || ids(&spool, "out").is_empty()).await;
+    assert!(ids(&spool, "files").is_empty());
+
+    // It came in on another SYSIN stream: sent on stream 1 all the same.
+    let job = job_deck(0xA8, "PEER", "RX", "BEHIND", &cards);
+    assert!(matches!(
+        a.send_file(job).await,
+        Event::StreamComplete(0xA8)
+    ));
+    assert_eq!(receive_on(&mut b).await.0, 0x98);
+
+    // For a node without a route, for this node (njord runs no jobs), and
+    // over max_hops: held, nobody is told.
+    for (n, (to, h)) in [("NOWHERE", 0), ("NJTEST", 0), ("BEHIND", 3)]
+        .into_iter()
+        .enumerate()
+    {
+        let job = with_hops(job_deck(0x98, "PEER", "RX", to, &cards), h);
+        assert!(matches!(
+            a.send_file(job).await,
+            Event::StreamComplete(0x98)
+        ));
+        wait_for("job held", || ids(&spool, "files").len() == n + 1).await;
+    }
+    a.pump(Duration::from_millis(300)).await;
+    assert!(a.replies.is_empty());
+    assert!(
+        a.events
+            .iter()
+            .all(|e| !matches!(e, Event::FileReceived { .. }))
+    );
+    assert!(ids(&spool, "out").is_empty());
+    assert_eq!(ids(&spool, "files").len(), 3);
+
+    stop.send(true).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Real jobs from DEARN (held by njord 2026-12-24), if there are any here.
+#[test]
+fn captured_jobs_decode() {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/captures/spool-samples/sysin"
+    );
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().extension().is_none_or(|x| x != "rec") {
+            continue;
+        }
+        let raw = std::fs::read(e.path()).unwrap();
+        let mut recs = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let l = u16::from_be_bytes([raw[i + 2], raw[i + 3]]) as usize;
+            recs.push(NjeRecord::compressed(
+                raw[i],
+                raw[i + 1],
+                &raw[i + 4..i + 4 + l],
+            ));
+            i += 4 + l;
+        }
+        let m = njordd::spool::describe(&recs);
+        assert_eq!(m.error, None);
+        assert!(m.is_job());
+        assert!(["DRNMIG3A", "DRNMIG3B"].contains(&m.to_node.as_str()));
+        assert_eq!(
+            (m.from_node.as_str(), m.from_user.as_str()),
+            ("DEARN", "FIX0MIG")
+        );
+        assert_eq!(m.records, 6);
+        n += 1;
+    }
+    eprintln!("{n} captured jobs checked");
 }

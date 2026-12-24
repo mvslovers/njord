@@ -53,7 +53,9 @@ Built ahead of plan (from "Later", M6 with Mike's OK, 2026-11-28 to
 12-02): store-and-forward of files, undeliverable files held as RSCS
 does (notice file, PURGE/TRANSFER, expiry).
 
-Still "Later": SYSIN/jobs (held, not forwarded), further code pages, TLS.
+Jobs (SYSIN) for other nodes are forwarded since 2026-12-24.
+
+Still "Later": further code pages, TLS.
 Not built from the goals: Docker image; JES2 never tested. What is still
 missing for a v1 is to be agreed (2026-12-02).
 

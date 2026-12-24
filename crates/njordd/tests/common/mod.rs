@@ -196,17 +196,21 @@ impl Peer {
     /// records (a few per buffer), EOF; then wait for C0 or B0.
     pub async fn send_file(&mut self, records: Vec<NjeRecord>) -> Event {
         use njord_proto::buffer::rcb;
+        let stream = records[0].rcb;
         self.events.clear();
         let a = self
             .s
             .send_records(
-                vec![NjeRecord::control(rcb::REQUEST_INIT, 0x99)],
+                vec![NjeRecord::control(rcb::REQUEST_INIT, stream)],
                 Instant::now(),
             )
             .unwrap();
         self.apply(a).await;
         let grant = self
-            .wait_event(|e| matches!(e, Event::StreamGranted(0x99) | Event::StreamRefused { .. }))
+            .wait_event(|e| {
+                matches!(e, Event::StreamGranted(r) if *r == stream)
+                    || matches!(e, Event::StreamRefused { .. })
+            })
             .await;
         if !matches!(grant, Event::StreamGranted(_)) {
             return grant;
@@ -216,14 +220,17 @@ impl Peer {
             self.apply(a).await;
         }
         let eof = NjeRecord {
-            rcb: 0x99,
+            rcb: stream,
             srcb: 0x80,
             body: vec![0],
         };
         let a = self.s.send_records(vec![eof], Instant::now()).unwrap();
         self.apply(a).await;
-        self.wait_event(|e| matches!(e, Event::StreamComplete(0x99) | Event::StreamRefused { .. }))
-            .await
+        self.wait_event(|e| {
+            matches!(e, Event::StreamComplete(r) if *r == stream)
+                || matches!(e, Event::StreamRefused { .. })
+        })
+        .await
     }
 
     pub async fn wait_event(&mut self, f: impl Fn(&Event) -> bool) -> Event {
@@ -240,4 +247,40 @@ impl Peer {
             self.pump(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// A job as RSCS sends it (DEARN, 2026-12-24): job header, cards, job
+/// trailer, no data set header.
+#[allow(dead_code)]
+pub fn job_deck(rcb: u8, from: &str, fuser: &str, to: &str, cards: &[&str]) -> Vec<NjeRecord> {
+    let general = |body| Header {
+        sections: vec![Section {
+            kind: 0,
+            modifier: 0,
+            body,
+        }],
+    };
+    let mut g = vec![0u8; 0xC8 - 4];
+    put(&mut g, 0x04, &291u16.to_be_bytes());
+    put(&mut g, 0x06, &text("A", 1));
+    put(&mut g, 0x18, &text("JOB0291", 8));
+    put(&mut g, 0x40, &text(from, 8));
+    put(&mut g, 0x48, &text(fuser, 8));
+    put(&mut g, 0x50, &text(to, 8));
+    let mut v = vec![NjeRecord::compressed(
+        rcb,
+        0xC0,
+        &general(g).to_segments(256)[0],
+    )];
+    for c in cards {
+        let mut x = vec![80u8];
+        x.extend(text(c, 80));
+        v.push(NjeRecord::compressed(rcb, 0x80, &x));
+    }
+    v.push(NjeRecord::compressed(
+        rcb,
+        0xD0,
+        &general(vec![0; 0x2C - 4]).to_segments(256)[0],
+    ));
+    v
 }

@@ -31,7 +31,8 @@ pub struct FileMeta {
     pub name: Option<String>,
     pub ftype: Option<String>,
     pub class: String,
-    /// "punch", "print" or "unknown", from the CP device type.
+    /// "punch", "print" or "unknown", from the CP device type; "job" for
+    /// SYSIN.
     pub device: String,
     pub records: usize,
     pub lrecl: u16,
@@ -63,6 +64,15 @@ fn device_name(dev: Option<u8>) -> &'static str {
         Some(0x82) => "punch",
         Some(0x41) | Some(0x80) | Some(0x81) => "print",
         _ => "unknown",
+    }
+}
+
+/// `device` of a job (SYSIN).
+const JOB: &str = "job";
+
+impl FileMeta {
+    pub fn is_job(&self) -> bool {
+        self.device == JOB
     }
 }
 
@@ -119,7 +129,16 @@ pub fn describe(records: &[NjeRecord]) -> FileMeta {
             m.ftype = Some(r.file_type.clone()).filter(|s| !s.is_empty());
         }
     }
-    m.records = job.datasets.iter().map(|d| d.records.len()).sum();
+    if records
+        .first()
+        .is_some_and(|r| njord_proto::job::is_sysin(r.rcb))
+    {
+        m.device = JOB.into();
+        m.to_node = ji.exec_node;
+        m.to_user = ji.exec_user;
+        m.class = ji.job_class;
+    }
+    m.records = job.cards.len() + job.datasets.iter().map(|d| d.records.len()).sum::<usize>();
     if let Some(ds) = job.datasets.first() {
         let cards: Vec<Vec<u8>> = ds.records.iter().map(|r| r.data.clone()).collect();
         if netdata::looks_like_netdata(&cards) {
@@ -560,9 +579,10 @@ pub fn content(records: &[NjeRecord]) -> Result<Content, String> {
         return Ok(Content::Netdata(u.records));
     }
     Ok(Content::Records(
-        job.datasets
+        job.cards
             .iter()
-            .flat_map(|d| d.records.iter().filter_map(line))
+            .chain(job.datasets.iter().flat_map(|d| &d.records))
+            .filter_map(line)
             .collect(),
     ))
 }

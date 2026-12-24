@@ -122,7 +122,14 @@ on any number.
   only the default route back to the link it came in on; a configured
   route points back at that link (a loop); its hop count would go above
   `[node] max_hops` (default 16; JES2 holds a job over its threshold the
-  same way); or it is SYSIN (a job), which is not forwarded yet.
+  same way).
+- Jobs (SYSIN) for other nodes go the same way (built 2026-12-24), on a
+  SYSIN stream; the target is NJHGXEQN in the job header. njord runs no
+  jobs: one for this node is held in the spool with a WARN. A job without
+  a route is held too, without the messages and the notice file described
+  below, because RSCS's behaviour for jobs has not been seen; it goes out
+  when a reload brings a route. Jobs held before that date have an error
+  in their metadata and stay held.
 - Two of these are held as RSCS holds them (`10-wire-format.md` 7.4): a
   file for a node with no route (pseudo link `*UNKNOWN`) and a file for a
   user this system does not have (`*NOTHERE`). The origin user gets

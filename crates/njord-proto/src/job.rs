@@ -11,7 +11,7 @@
 //! 44 bytes, 300 bytes in all). The spec calls the prefix length the
 //! combined length `[Z p.48]`; njord goes by the segments.
 
-use crate::buffer::NjeRecord;
+use crate::buffer::{NjeRecord, RecordType};
 use crate::ebcdic;
 use crate::error::{Error, Result};
 
@@ -22,6 +22,14 @@ pub mod srcb {
     pub const JOB_TRAILER: u8 = 0xD0;
     /// Standard SYSOUT/SYSIN data record without carriage control.
     pub const DATA: u8 = 0x80;
+}
+
+/// First SYSIN stream; jobs are kept under this RCB.
+pub const SYSIN_STREAM: u8 = 0x98;
+
+/// Whether an RCB is a SYSIN stream (a job), X'98'-X'F8'. `[Z p.155]`
+pub fn is_sysin(rcb: u8) -> bool {
+    matches!(RecordType::of(rcb, srcb::DATA), Some(RecordType::Sysin(_)))
 }
 
 /// Section type of the RSCS section of a data set header. `[Z p.79]`
@@ -197,6 +205,9 @@ pub struct JobInfo {
     pub print_user: String,
     pub punch_node: String,
     pub punch_user: String,
+    /// NJHGXEQN and NJHGXEQU: where a job (SYSIN) is to run.
+    pub exec_node: String,
+    pub exec_user: String,
     pub records: u32,
     /// NJHGETS: time the job entered the system, S/370 TOD clock (STCK).
     pub entered_stck: u64,
@@ -225,6 +236,8 @@ impl JobInfo {
             print_user: g.text(0x68, 8),
             punch_node: g.text(0x70, 8),
             punch_user: g.text(0x78, 8),
+            exec_node: g.text(0x50, 8),
+            exec_user: g.text(0x58, 8),
             records: g.uint(0xC4, 4),
             entered_stck: ((g.uint(0x38, 4) as u64) << 32) | g.uint(0x3C, 4) as u64,
         }
@@ -323,6 +336,9 @@ pub struct Dataset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub header: Header,
+    /// Records before any data set header: the cards of a job. Only SYSIN
+    /// has them (RSCS sends a job as job header, cards, job trailer).
+    pub cards: Vec<DataRecord>,
     pub datasets: Vec<Dataset>,
     pub trailer: Option<Header>,
 }
@@ -380,7 +396,9 @@ impl Job {
             offset: 0,
             value: data.first().map_or(0, |d| d.0),
         })?;
-        let mut datasets = Vec::new();
+        let sysin = records.first().is_some_and(|r| is_sysin(r.rcb));
+        let mut cards = Vec::new();
+        let mut datasets: Vec<Dataset> = Vec::new();
         let mut trailer = None;
         while i < data.len() {
             if let Some(h) = header_run(&mut i, srcb::DATASET_HEADER)? {
@@ -409,14 +427,20 @@ impl Job {
                     value: *s,
                 });
             }
-            let ds = datasets.last_mut().ok_or(Error::BadValue {
-                what: "data record before data set header",
-                offset: i,
-                value: *s,
-            })?;
+            let out = match datasets.last_mut() {
+                Some(ds) => &mut ds.records,
+                None if sysin => &mut cards,
+                None => {
+                    return Err(Error::BadValue {
+                        what: "data record before data set header",
+                        offset: i,
+                        value: *s,
+                    });
+                }
+            };
             match s & 0x0C {
                 0x00 => {
-                    ds.records.push(DataRecord {
+                    out.push(DataRecord {
                         srcb: *s,
                         data: unspanned(d)?,
                     });
@@ -465,7 +489,7 @@ impl Job {
                         });
                     }
                     rec.resize(lrecl, ebcdic::BLANK);
-                    ds.records.push(DataRecord {
+                    out.push(DataRecord {
                         srcb: first_srcb & !0x0C,
                         data: rec,
                     });
@@ -481,6 +505,7 @@ impl Job {
         }
         Ok(Job {
             header,
+            cards,
             datasets,
             trailer,
         })
@@ -803,6 +828,38 @@ mod tests {
         assert_eq!(r.data.len(), 300);
         assert_eq!(&r.data[..7], &ebcdic::encode("ABCDEFG")[..]);
         assert_eq!(r.srcb, 0x80);
+    }
+
+    /// A job as RSCS sends it (DEARN, 2026-12-24): job header, cards, job
+    /// trailer, no data set header; the target is in the job header.
+    #[test]
+    fn sysin_job() {
+        let mut h = njh();
+        let g = &mut h.sections[0].body;
+        g[0x50 - 4..0x58 - 4].copy_from_slice(&text("NODEC", 8));
+        let on = |rcb: u8| {
+            let mut v: Vec<NjeRecord> = h
+                .to_segments(256)
+                .iter()
+                .map(|s| NjeRecord::compressed(rcb, 0xC0, s))
+                .collect();
+            let mut card = vec![80u8];
+            card.extend(ebcdic::encode("//JOB1 JOB (1),CLASS=A"));
+            v.push(NjeRecord::compressed(rcb, 0x80, &card));
+            v
+        };
+        let job = Job::from_records(&on(0x98)).unwrap();
+        assert!(job.datasets.is_empty());
+        assert_eq!(job.cards.len(), 1);
+        assert_eq!(job.cards[0].data, text("//JOB1 JOB (1),CLASS=A", 80));
+        let ji = job.info();
+        assert_eq!(
+            (ji.exec_node.as_str(), ji.exec_user.as_str()),
+            ("NODEC", "")
+        );
+        assert!(Job::from_records(&on(0xF8)).is_ok());
+        assert!(Job::from_records(&on(0x99)).is_err(), "SYSOUT needs one");
+        assert!(!is_sysin(0x88) && !is_sysin(0x99));
     }
 
     #[test]
