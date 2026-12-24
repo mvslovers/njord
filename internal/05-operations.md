@@ -132,6 +132,11 @@ receipt for each part. Files already queued for the link are not split.
   in the outbox of the link the route names, then removes it from the
   spool. A link that is down gets it when it comes up. Nobody is told, as
   an intermediate node does not report; the destination node does.
+- A file can hold data sets for several destinations: JES2 sends the print
+  and punch output of a job in one file, whatever their `/*ROUTE` cards
+  say (`*MULTI*` in RSCS's messages). njord divides it by node and user
+  when it is received, before it is acknowledged; each part has the job
+  header and trailer and is handled as a file of its own (2026-12-24).
 - A file for another node stays held in the spool, with a WARN naming the
   target, when: its headers could not be decoded; there is no route, or
   only the default route back to the link it came in on; a configured

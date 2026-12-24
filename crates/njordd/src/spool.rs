@@ -246,6 +246,32 @@ impl NewFile {
         self.finish_as(id, link)
     }
 
+    /// Enter a received file: one spool file per destination, if its data
+    /// sets have several (`*MULTI*` in RSCS's messages; JES2 sends a job's
+    /// print and punch output in one file). All of them or none. Blocking.
+    pub fn finish_received(mut self, link: &str) -> std::io::Result<Vec<FileMeta>> {
+        let mut to: Vec<_> = self
+            .sample
+            .iter()
+            .filter_map(njord_proto::job::destination)
+            .collect();
+        to.sort();
+        to.dedup();
+        if to.len() < 2 {
+            return Ok(vec![self.finish(link)?]);
+        }
+        self.file.flush()?;
+        let mut from = RecordReader::open(&self.tmp)?;
+        let mut split = Splitter::new(&self.spool);
+        loop {
+            let (records, last) = from.chunk(64 * 1024)?;
+            split.append(&records, njord_proto::job::destination)?;
+            if last {
+                return split.finish(link, false);
+            }
+        }
+    }
+
     /// `id` is reserved ([`Spool::reserve`]); freed again on an error.
     fn finish_as(mut self, id: u32, link: &str) -> std::io::Result<FileMeta> {
         let mut meta = describe(&self.sample);
@@ -279,6 +305,104 @@ impl Drop for NewFile {
         if !self.finished {
             let _ = std::fs::remove_file(&self.tmp);
         }
+    }
+}
+
+/// Divides a file with several data sets into files that each have the job
+/// header, some of the data sets, and the job trailer.
+pub struct Splitter {
+    spool: Spool,
+    job_header: Vec<NjeRecord>,
+    parts: Vec<Part>,
+    /// The part the last data set header went to.
+    current: usize,
+}
+
+struct Part {
+    file: NewFile,
+    key: Option<Vec<u8>>,
+    has_data: bool,
+}
+
+impl Splitter {
+    /// The files go into `spool`.
+    pub fn new(spool: &Spool) -> Self {
+        Splitter {
+            spool: spool.clone(),
+            job_header: Vec::new(),
+            parts: Vec::new(),
+            current: 0,
+        }
+    }
+
+    /// Append the next records. `key` is asked for each data set: those with
+    /// the same key go into one file, one without a key gets its own.
+    /// Blocking.
+    pub fn append(
+        &mut self,
+        records: &[NjeRecord],
+        key: impl Fn(&NjeRecord) -> Option<Vec<u8>>,
+    ) -> std::io::Result<()> {
+        use njord_proto::job::{srcb, starts_header};
+        for run in records.chunk_by(|a, b| a.srcb == b.srcb && !starts_header(b)) {
+            match run[0].srcb {
+                srcb::JOB_HEADER => self.job_header.extend_from_slice(run),
+                srcb::JOB_TRAILER => {
+                    for p in &mut self.parts {
+                        p.file.append(run)?;
+                    }
+                }
+                s => {
+                    if s == srcb::DATASET_HEADER && starts_header(&run[0]) {
+                        let key = key(&run[0]);
+                        let same = |p: &Part| key.is_some() && p.key == key;
+                        self.current = match self.parts.iter().position(same) {
+                            Some(i) => i,
+                            None => {
+                                let mut file = self.spool.create()?;
+                                file.append(&self.job_header)?;
+                                self.parts.push(Part {
+                                    file,
+                                    key,
+                                    has_data: false,
+                                });
+                                self.parts.len() - 1
+                            }
+                        };
+                    }
+                    let Some(p) = self.parts.get_mut(self.current) else {
+                        return Err(std::io::Error::other(
+                            "data before the first data set header",
+                        ));
+                    };
+                    p.has_data |= s != srcb::DATASET_HEADER;
+                    p.file.append(run)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enter the files into the spool, all or none. `skip_empty`: leave out
+    /// those without data records. Blocking.
+    pub fn finish(mut self, link: &str, skip_empty: bool) -> std::io::Result<Vec<FileMeta>> {
+        self.parts.retain(|p| p.has_data || !skip_empty);
+        if self.parts.is_empty() {
+            return Err(std::io::Error::other("no data set with records"));
+        }
+        let mut done: Vec<FileMeta> = Vec::new();
+        for p in self.parts {
+            match p.file.finish(link) {
+                Ok(m) => done.push(m),
+                Err(e) => {
+                    for m in done {
+                        let _ = self.spool.delete(m.id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(done)
     }
 }
 

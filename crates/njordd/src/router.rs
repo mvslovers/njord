@@ -1507,15 +1507,18 @@ fn copy_to_outbox(
     max: u16,
     split: bool,
 ) -> Result<(Vec<crate::spool::FileMeta>, u16), String> {
-    use crate::spool::{NewFile, Spool};
-    use njord_proto::job::{srcb, starts_header};
+    use crate::spool::{Splitter, Spool};
     let unreadable = |e| format!("not readable: {e}");
     let not_queued = |e| format!("not queued on {out}: {e}");
     let outbox = Spool::outbox(dir);
     let mut from = Spool::new(dir).reader(id).map_err(unreadable)?;
-    // Files to queue, and whether each has data records.
-    let mut parts: Vec<(NewFile, bool)> = Vec::new();
-    let mut job_header = Vec::new();
+    // Jobs have no data sets to split.
+    let split = split && from.rcb().is_some_and(|r| !njord_proto::job::is_sysin(r));
+    let mut whole = match split {
+        true => None,
+        false => Some(outbox.create().map_err(not_queued)?),
+    };
+    let mut parts = Splitter::new(&outbox);
     let mut hops = None;
     loop {
         let (mut records, last) = from.chunk(64 * 1024).map_err(unreadable)?;
@@ -1537,59 +1540,21 @@ fn copy_to_outbox(
             }
             hops = Some(h);
         }
-        let split = split && records.iter().all(|r| !njord_proto::job::is_sysin(r.rcb));
-        if !split {
-            if parts.is_empty() {
-                parts.push((outbox.create().map_err(not_queued)?, true));
-            }
-            parts[0].0.append(&records).map_err(not_queued)?;
-        } else {
-            // Runs of records that go to the same place.
-            for run in records.chunk_by(|a, b| a.srcb == b.srcb && !starts_header(b)) {
-                match run[0].srcb {
-                    srcb::JOB_HEADER => job_header.extend_from_slice(run),
-                    srcb::JOB_TRAILER => {
-                        for (p, _) in &mut parts {
-                            p.append(run).map_err(not_queued)?;
-                        }
-                    }
-                    s => {
-                        if s == srcb::DATASET_HEADER && starts_header(&run[0]) {
-                            let mut p = outbox.create().map_err(not_queued)?;
-                            p.append(&job_header).map_err(not_queued)?;
-                            parts.push((p, false));
-                        }
-                        let Some((p, data)) = parts.last_mut() else {
-                            return Err("data before the first data set header".into());
-                        };
-                        *data |= s != srcb::DATASET_HEADER;
-                        p.append(run).map_err(not_queued)?;
-                    }
-                }
-            }
+        match &mut whole {
+            Some(f) => f.append(&records),
+            None => parts.append(&records, |_| None),
         }
+        .map_err(not_queued)?;
         if last {
             break;
         }
     }
-    // NJE38 refuses a data set without records just the same.
-    parts.retain(|(_, data)| *data);
-    if parts.is_empty() {
-        return Err("no data set with records".into());
+    let queued = match whole {
+        Some(f) => f.finish(out).map(|m| vec![m]),
+        // NJE38 refuses a data set without records just the same.
+        None => parts.finish(out, true),
     }
-    let mut queued: Vec<crate::spool::FileMeta> = Vec::new();
-    for (p, _) in parts {
-        match p.finish(out) {
-            Ok(m) => queued.push(m),
-            Err(e) => {
-                // All or none: the file stays in the spool.
-                for m in queued {
-                    let _ = outbox.delete(m.id);
-                }
-                return Err(not_queued(e));
-            }
-        }
-    }
+    .map_err(not_queued)?;
     Ok((queued, hops.unwrap_or(0)))
 }
 

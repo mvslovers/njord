@@ -44,6 +44,15 @@ pub fn job_name(line: &str) -> Option<String> {
     (ok && w.next() == Some("JOB")).then(|| name.to_string())
 }
 
+/// The job name of a deck. JES2 statements such as `/*PRIORITY` may stand
+/// before the JOB card.
+pub fn deck_name(lines: &[String]) -> Option<String> {
+    lines
+        .iter()
+        .find(|l| !l.starts_with("/*"))
+        .and_then(|l| job_name(l))
+}
+
 impl SubmitJob {
     fn job_header(&self) -> Header {
         let mut b = Body::new(0xC8);
@@ -111,5 +120,8 @@ mod tests {
         ] {
             assert_eq!(n(bad), None, "{bad:?}");
         }
+        let deck = |l: &[&str]| deck_name(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(deck(&["/*PRIORITY 5", "//A JOB"]).as_deref(), Some("A"));
+        assert_eq!(deck(&["//S EXEC PGM=X", "//A JOB"]), None);
     }
 }

@@ -827,7 +827,7 @@ async fn post_job(
         from_node: st.node.clone(),
         from_user: from_user.clone(),
         to_node,
-        job_name: njord_proto::submit::job_name(&j.lines[0]).unwrap_or_else(|| from_user.clone()),
+        job_name: njord_proto::submit::deck_name(&j.lines).unwrap_or_else(|| from_user.clone()),
         sent_stck: njord_proto::sendfile::unix_micros_to_stck(
             jiff::Timestamp::now().as_second() * 1_000_000,
         ),

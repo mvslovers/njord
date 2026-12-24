@@ -423,6 +423,58 @@ async fn data_sets_are_split_for_a_link() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file with data sets for several destinations (JES2: print to one node,
+/// punch to another) is divided when it comes in; each part goes its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_destinations_go_their_own_ways() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("njord-multi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spool = dir.join("spool");
+    let port = free_port();
+    let stop = start(port, &spool);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut a = Peer::connect(port, "PEER", "NJTEST").await;
+
+    // Two for BOB at BEHIND with one for ANN at MVS between them, and one
+    // for this node, for a user it does not have.
+    let sets = [
+        punch_file("PEER", "RX", "BEHIND", "BOB", &["log"]),
+        punch_file("PEER", "RX", "MVS", "ANN", &["cards", "more"]),
+        punch_file("PEER", "RX", "BEHIND", "BOB", &["print"]),
+        punch_file("PEER", "RX", "NJTEST", "NOSUCHU9", &["here"]),
+    ];
+    let head = sets[0][0].clone();
+    let tail = sets[0].last().unwrap().clone();
+    let with = |which: &[usize]| {
+        let mut v = vec![head.clone()];
+        for i in which {
+            v.extend_from_slice(&sets[*i][1..sets[*i].len() - 1]);
+        }
+        v.push(tail.clone());
+        v
+    };
+    assert!(matches!(
+        a.send_file(with(&[0, 1, 2, 3])).await,
+        Event::StreamComplete(0x99)
+    ));
+    let mut c = Peer::connect(port, "OTHER", "NJTEST").await;
+    let got = receive(&mut c).await;
+    assert_eq!(data(&got), data(&with_hops(with(&[0, 2]), 1)));
+    let mut b = Peer::connect(port, "NOJOBS", "NJTEST").await;
+    let got = receive(&mut b).await;
+    assert_eq!(data(&got), data(&with_hops(with(&[1]), 1)));
+    // The sender gets the notice about the unknown user.
+    let notice = njordd::spool::describe(&receive(&mut a).await);
+    assert_eq!(notice.name.as_deref(), Some("*NOTHERE"));
+    wait_for("nothing left queued", || ids(&spool, "out").is_empty()).await;
+    wait_for("one held here", || ids(&spool, "files").len() == 1).await;
+    let held = njordd::spool::Spool::new(&spool).list().remove(0);
+    assert_eq!((held.to_user.as_str(), held.records), ("NOSUCHU9", 1));
+
+    stop.send(true).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Real jobs from DEARN (held by njord 2026-12-24), if there are any here.
 #[test]
 fn captured_jobs_decode() {

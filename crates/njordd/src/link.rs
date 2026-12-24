@@ -871,40 +871,49 @@ async fn store_file(
             None => crate::spool::Spool::new(&dir).create()?,
         };
         f.append(&records)?;
-        f.finish(&l)
+        f.finish_received(&l)
     })
     .await
     .map_err(|e| std::io::Error::other(e.to_string()))
     .and_then(|r| r);
     match res {
-        Ok(meta) => {
-            info!(
-                link,
-                id = meta.id,
-                from = format!("{}({})", meta.from_node, meta.from_user),
-                to = format!("{}({})", meta.to_node, meta.to_user),
-                name = format!(
-                    "{} {}",
-                    meta.name.as_deref().unwrap_or(""),
-                    meta.ftype.as_deref().unwrap_or("")
-                ),
-                records = meta.records,
-                netdata = meta.netdata,
-                "file received"
-            );
-            if let Some(e) = &meta.error {
-                warn!(
+        Ok(files) => {
+            if files.len() > 1 {
+                info!(
                     link,
-                    id = meta.id,
-                    "file headers not decoded, kept raw: {e}"
+                    parts = files.len(),
+                    "file for several destinations divided"
                 );
             }
-            if let Err(e) = ctx
-                .to_router
-                .send((link, crate::router::FromLink::File(Box::new(meta))))
-                .await
-            {
-                warn!("router gone: {e}");
+            for meta in files {
+                info!(
+                    link,
+                    id = meta.id,
+                    from = format!("{}({})", meta.from_node, meta.from_user),
+                    to = format!("{}({})", meta.to_node, meta.to_user),
+                    name = format!(
+                        "{} {}",
+                        meta.name.as_deref().unwrap_or(""),
+                        meta.ftype.as_deref().unwrap_or("")
+                    ),
+                    records = meta.records,
+                    netdata = meta.netdata,
+                    "file received"
+                );
+                if let Some(e) = &meta.error {
+                    warn!(
+                        link,
+                        id = meta.id,
+                        "file headers not decoded, kept raw: {e}"
+                    );
+                }
+                if let Err(e) = ctx
+                    .to_router
+                    .send((link.clone(), crate::router::FromLink::File(Box::new(meta))))
+                    .await
+                {
+                    warn!("router gone: {e}");
+                }
             }
             true
         }

@@ -565,6 +565,17 @@ pub fn bump_hops(records: &mut [NjeRecord]) -> Result<u16> {
 /// (segment prefix + offset) `[Z p.48]`.
 const DEST_AT: usize = 4 + 0x04;
 
+/// NDHGNODE and NDHGRMT of a data set header's first segment, 16 bytes of
+/// EBCDIC with binary zeros as blanks. None for any other record.
+pub fn destination(r: &NjeRecord) -> Option<Vec<u8>> {
+    if r.srcb != srcb::DATASET_HEADER || !starts_header(r) {
+        return None;
+    }
+    let d = r.data().ok()?;
+    let blank = |b: &u8| if *b == 0 { ebcdic::BLANK } else { *b };
+    Some(d.get(DEST_AT..DEST_AT + 16)?.iter().map(blank).collect())
+}
+
 /// Send the file somewhere else, as RSCS TRANSFER does: set the
 /// destination node and user of every data set header (NDHGNODE,
 /// NDHGRMT). The job header and NETDATA keep the old destination, as in
