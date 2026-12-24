@@ -82,7 +82,15 @@ never keeps a file waiting.
 for it in the spool (WARN). Needed for NJE38: it leaves the offer of a
 SYSIN stream unanswered (DRNMIG3A, 2026-12-24). An offer without an answer
 for a minute is logged once with a WARN; the file goes on waiting, because
-the protocol sets no limit.
+the protocol sets no limit. The same goes for a file that was sent whole
+but is not completed (C0).
+
+`split_datasets = true` on a link: a file with several data sets, such as
+the output of a JES2 job, is forwarded as one file per data set, each with
+the job header and trailer. Also for NJE38, which takes one data set per
+file and otherwise never completes the stream (2.3.0 and 2.5.0,
+2026-12-24). Data sets without records are left out. The receiver sends a
+receipt for each part. Files already queued for the link are not split.
 
 ## Spool
 

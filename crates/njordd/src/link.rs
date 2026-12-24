@@ -127,9 +127,13 @@ struct Outgoing {
     reader: Option<crate::spool::RecordReader>,
     /// When we asked for the stream; None once the partner granted it.
     offered: Option<Instant>,
+    /// Since when the partner has all of it and we wait for C0.
+    sent: Option<Instant>,
+    warned: bool,
 }
 
-/// An offer without an answer (A0 or B0) for this long is logged, once.
+/// An offer without an answer (A0 or B0), or a file without its completion
+/// (C0), is logged once after this long.
 const UNANSWERED: Duration = Duration::from_secs(60);
 
 /// The files a session is sending, by stream RCB, and those refused lately.
@@ -137,8 +141,6 @@ const UNANSWERED: Duration = Duration::from_secs(60);
 struct Sending {
     current: std::collections::BTreeMap<u8, Outgoing>,
     refused: std::collections::HashMap<u32, Instant>,
-    /// Streams whose offer was logged as unanswered.
-    silent: std::collections::BTreeSet<u8>,
 }
 
 impl Sending {
@@ -148,23 +150,34 @@ impl Sending {
         self.current.keys().filter(jobs).count()
     }
 
-    /// The protocol has no time limit for the answer to an offer, so the
-    /// file keeps waiting; the operator should know.
-    fn warn_unanswered(&mut self, link: &str) {
-        for (rcb, o) in &self.current {
-            if o.offered.is_some_and(|t| t.elapsed() >= UNANSWERED) && self.silent.insert(*rcb) {
-                warn!(
-                    link,
-                    id = o.meta.id,
-                    to = format!("{}({})", o.meta.to_node, o.meta.to_user),
-                    "partner does not answer the offer of stream X'{rcb:02X}', {} waits",
-                    if o.meta.is_job() {
-                        "job (a partner that takes no jobs needs `jobs = false`)"
-                    } else {
-                        "file"
-                    }
-                );
+    /// The protocol has no time limit for the answer to an offer, nor for
+    /// the completion of a file, so it keeps waiting; the operator should
+    /// know. Called once per [`OUTBOX_POLL`].
+    fn warn_unanswered(&mut self, link: &str, s: &Session) {
+        for (rcb, o) in &mut self.current {
+            if s.awaits_completion(*rcb) {
+                o.sent.get_or_insert_with(Instant::now);
             }
+            let late = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() >= UNANSWERED);
+            let what = if o.warned {
+                continue;
+            } else if late(o.offered) && o.meta.is_job() {
+                "does not answer the offer of a job (a partner that takes none needs jobs = false)"
+            } else if late(o.offered) {
+                "does not answer the offer of a file"
+            } else if late(o.sent) {
+                "has the whole file but does not complete it (NJE38 needs split_datasets = true)"
+            } else {
+                continue;
+            };
+            o.warned = true;
+            warn!(
+                link,
+                id = o.meta.id,
+                to = format!("{}({})", o.meta.to_node, o.meta.to_user),
+                stream = format!("{rcb:02X}"),
+                "partner {what}; it waits"
+            );
         }
     }
 }
@@ -451,7 +464,6 @@ async fn drive(
     let mut draining = false;
     // Files offered in an earlier session are offered again from the start.
     sending.current.clear();
-    sending.silent.clear();
     let (mut rd, mut wr) = stream.split();
     // Files coming in, by stream RCB, written to the spool as they come.
     let mut receiving = Receiving::new();
@@ -510,6 +522,7 @@ async fn drive(
                         && let Some(o) = sending.current.get_mut(&r)
                     {
                         o.offered = None;
+                        o.warned = false;
                     }
                     if matches!(e, Event::Up { .. }) {
                         was_up = true;
@@ -599,7 +612,7 @@ async fn drive(
                 }
             }
             _ = poll.tick() => {
-                sending.warn_unanswered(&ctx.link.name);
+                sending.warn_unanswered(&ctx.link.name, &s);
                 if !draining {
                     actions = offer_next(ctx, sending, &mut s).await;
                 }
@@ -800,6 +813,8 @@ async fn offer_next(ctx: &mut Ctx, sending: &mut Sending, s: &mut Session) -> Ve
                 meta,
                 reader: Some(reader),
                 offered: Some(now),
+                sent: None,
+                warned: false,
             },
         );
         actions.extend(a);

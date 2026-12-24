@@ -443,6 +443,14 @@ impl Session {
         self.outbound.contains_key(&stream_rcb)
     }
 
+    /// Whether the whole file went out on this stream and the partner has
+    /// not completed it (C0) yet.
+    pub fn awaits_completion(&self, stream_rcb: u8) -> bool {
+        self.outbound
+            .get(&stream_rcb)
+            .is_some_and(|o| o.phase == OutPhase::Sent)
+    }
+
     /// Refuse new stream offers (B0) while draining; streams in flight go
     /// on.
     pub fn set_draining(&mut self, on: bool) {

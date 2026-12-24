@@ -133,6 +133,8 @@ pub struct Router {
     default_route: Option<String>,
     /// Links with `jobs = false`.
     no_jobs: HashSet<String>,
+    /// Links with `split_datasets = true`.
+    split: HashSet<String>,
     own: Vec<Command>,
     status: Registry,
     started: Instant,
@@ -175,7 +177,8 @@ impl Router {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             default_route: cfg.routes.get("default").cloned(),
-            no_jobs: no_jobs(cfg),
+            no_jobs: links_with(cfg, |l| !l.jobs),
+            split: links_with(cfg, |l| l.split_datasets),
             own: cfg.commands.clone(),
             status,
             started: Instant::now(),
@@ -536,6 +539,7 @@ impl Router {
             );
         }
         let (id, max, meta) = (f.id, self.max_hops, f.clone());
+        let split = self.split.contains(&out);
         self.forwarding.lock().unwrap().insert(id);
         let busy = InFlight(self.forwarding.clone(), id);
         tokio::task::spawn_blocking(move || {
@@ -557,7 +561,7 @@ impl Router {
                     let _ = spool.save_meta(&m);
                 }
             };
-            let (queued, hops) = match copy_to_outbox(&dir, id, &out, max) {
+            let (queued, hops) = match copy_to_outbox(&dir, id, &out, max, split) {
                 Ok(r) => r,
                 Err(why) => return hold(why),
             };
@@ -571,7 +575,11 @@ impl Router {
                 id,
                 link = %meta.link,
                 out,
-                queued = queued.id,
+                queued = queued
+                    .iter()
+                    .map(|q| q.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
                 hops,
                 from = format!("{}({})", meta.from_node, meta.from_user),
                 to = format!("{}({})", meta.to_node, meta.to_user),
@@ -1063,7 +1071,8 @@ impl Router {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         self.default_route = cfg.routes.get("default").cloned();
-        self.no_jobs = no_jobs(&cfg);
+        self.no_jobs = links_with(&cfg, |l| !l.jobs);
+        self.split = links_with(&cfg, |l| l.split_datasets);
         self.own = cfg.commands;
         self.max_hops = cfg.node.max_hops;
         self.hold_days = cfg.node.hold_days;
@@ -1476,27 +1485,33 @@ pub async fn run(
     }
 }
 
-fn no_jobs(cfg: &Config) -> HashSet<String> {
-    let l = cfg.links.iter().filter(|l| !l.jobs);
+/// Names of the links with some property.
+fn links_with(cfg: &Config, f: impl Fn(&crate::config::Link) -> bool) -> HashSet<String> {
+    let l = cfg.links.iter().filter(|l| f(l));
     l.map(|l| l.name.clone()).collect()
 }
 
 const EXPIRY_CHECK: Duration = Duration::from_secs(600);
 
 /// Copy spool file `id` into the queue for link `out`, piece by piece, with
-/// its hop count one up. Returns the queued file and the count, or why it
-/// cannot go on. Blocking.
+/// its hop count one up; with `split`, as one file per data set. Returns the
+/// queued files and the count, or why it cannot go on. Blocking.
 fn copy_to_outbox(
     dir: &std::path::Path,
     id: u32,
     out: &str,
     max: u16,
-) -> Result<(crate::spool::FileMeta, u16), String> {
-    use crate::spool::Spool;
+    split: bool,
+) -> Result<(Vec<crate::spool::FileMeta>, u16), String> {
+    use crate::spool::{NewFile, Spool};
+    use njord_proto::job::{srcb, starts_header};
     let unreadable = |e| format!("not readable: {e}");
     let not_queued = |e| format!("not queued on {out}: {e}");
+    let outbox = Spool::outbox(dir);
     let mut from = Spool::new(dir).reader(id).map_err(unreadable)?;
-    let mut to = Spool::outbox(dir).create().map_err(not_queued)?;
+    // Files to queue, and whether each has data records.
+    let mut parts: Vec<(NewFile, bool)> = Vec::new();
+    let mut job_header = Vec::new();
     let mut hops = None;
     loop {
         let (mut records, last) = from.chunk(64 * 1024).map_err(unreadable)?;
@@ -1518,12 +1533,59 @@ fn copy_to_outbox(
             }
             hops = Some(h);
         }
-        to.append(&records).map_err(not_queued)?;
+        let split = split && records.iter().all(|r| !njord_proto::job::is_sysin(r.rcb));
+        if !split {
+            if parts.is_empty() {
+                parts.push((outbox.create().map_err(not_queued)?, true));
+            }
+            parts[0].0.append(&records).map_err(not_queued)?;
+        } else {
+            // Runs of records that go to the same place.
+            for run in records.chunk_by(|a, b| a.srcb == b.srcb && !starts_header(b)) {
+                match run[0].srcb {
+                    srcb::JOB_HEADER => job_header.extend_from_slice(run),
+                    srcb::JOB_TRAILER => {
+                        for (p, _) in &mut parts {
+                            p.append(run).map_err(not_queued)?;
+                        }
+                    }
+                    s => {
+                        if s == srcb::DATASET_HEADER && starts_header(&run[0]) {
+                            let mut p = outbox.create().map_err(not_queued)?;
+                            p.append(&job_header).map_err(not_queued)?;
+                            parts.push((p, false));
+                        }
+                        let Some((p, data)) = parts.last_mut() else {
+                            return Err("data before the first data set header".into());
+                        };
+                        *data |= s != srcb::DATASET_HEADER;
+                        p.append(run).map_err(not_queued)?;
+                    }
+                }
+            }
+        }
         if last {
             break;
         }
     }
-    let queued = to.finish(out).map_err(not_queued)?;
+    // NJE38 refuses a data set without records just the same.
+    parts.retain(|(_, data)| *data);
+    if parts.is_empty() {
+        return Err("no data set with records".into());
+    }
+    let mut queued: Vec<crate::spool::FileMeta> = Vec::new();
+    for (p, _) in parts {
+        match p.finish(out) {
+            Ok(m) => queued.push(m),
+            Err(e) => {
+                // All or none: the file stays in the spool.
+                for m in queued {
+                    let _ = outbox.delete(m.id);
+                }
+                return Err(not_queued(e));
+            }
+        }
+    }
     Ok((queued, hops.unwrap_or(0)))
 }
 

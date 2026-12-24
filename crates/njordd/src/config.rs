@@ -247,6 +247,11 @@ pub struct Link {
     /// SYSIN stream; with `false`, jobs for the link are held in the spool.
     #[serde(default = "default_jobs")]
     pub jobs: bool,
+    /// Forward a file with several data sets (JES2 job output) as one file
+    /// per data set. NJE38 takes only one per file: it drops the rest and
+    /// never completes the stream.
+    #[serde(default)]
+    pub split_datasets: bool,
     /// Line and node password we send in the signon (RSCS on the other
     /// side: `RLPASS`, `RNPASS`). 1-8 characters, upper-cased.
     pub send_line_password: Option<Secret>,

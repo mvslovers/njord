@@ -36,6 +36,7 @@ fn start(port: u16, spool: &Path) -> watch::Sender<bool> {
         name = "NOJOBS"
         allow_from = ["127.0.0.1"]
         jobs = false
+        split_datasets = true
 
         [routes]
         default = "PEER"
@@ -347,6 +348,77 @@ async fn unanswered_job_does_not_block_files() {
         }
     }
 
+    stop.send(true).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `split_datasets`: job output with several data sets goes out as one file
+/// per data set, each with the job header and trailer; empty ones do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn data_sets_are_split_for_a_link() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("njord-split-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spool = dir.join("spool");
+    let port = free_port();
+    let stop = start(port, &spool);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut a = Peer::connect(port, "PEER", "NJTEST").await;
+
+    // The second one is longer than the pieces the spool is read in.
+    let long: Vec<String> = (0..2000).map(|i| format!("{i:076}")).collect();
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    let sets: [&[&str]; 4] = [&["one", "two"], &long, &[], &["last"]];
+    let output = |to: &str| -> (Vec<NjeRecord>, Vec<Vec<NjeRecord>>) {
+        let single: Vec<_> = sets
+            .iter()
+            .map(|l| punch_file("PEER", "RX", to, "BOB", l))
+            .collect();
+        let body = |f: &Vec<NjeRecord>| f[1..f.len() - 1].to_vec();
+        let mut all = vec![single[0][0].clone()];
+        all.extend(single.iter().flat_map(body));
+        all.push(single[0].last().unwrap().clone());
+        (all, single)
+    };
+
+    let (all, single) = output("MVS");
+    assert!(matches!(
+        a.send_file(all).await,
+        Event::StreamComplete(0x99)
+    ));
+    wait_for("original gone, parts queued", || {
+        ids(&spool, "files").is_empty() && ids(&spool, "out").len() == 3
+    })
+    .await;
+    let mut b = Peer::connect(port, "NOJOBS", "NJTEST").await;
+    for i in [0, 1, 3] {
+        let got = receive(&mut b).await;
+        assert!(
+            data(&got) == data(&with_hops(single[i].clone(), 1)),
+            "part {i} differs"
+        );
+    }
+    wait_for("outbox empty", || ids(&spool, "out").is_empty()).await;
+
+    // Nothing in any data set: held, not lost.
+    let empty = punch_file("PEER", "RX", "MVS", "BOB", &[]);
+    a.send_file(empty).await;
+    wait_for("empty file held", || ids(&spool, "files").len() == 1).await;
+    assert!(ids(&spool, "out").is_empty());
+
+    // Other links get the file as it came.
+    let (all, _) = output("BEHIND");
+    a.send_file(all.clone()).await;
+    let mut c = Peer::connect(port, "OTHER", "NJTEST").await;
+    let got = receive(&mut c).await;
+    assert!(data(&got) == data(&with_hops(all, 1)), "changed");
+
+    // No half-written files left.
+    let left = std::fs::read_dir(spool.join("out")).unwrap().flatten();
+    assert_eq!(
+        left.filter(|e| e.file_name().to_string_lossy().starts_with(".new"))
+            .count(),
+        0
+    );
     stop.send(true).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

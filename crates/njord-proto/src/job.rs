@@ -516,6 +516,17 @@ impl Job {
     }
 }
 
+/// Whether a record is the first segment (number 0) of a job header, data
+/// set header or job trailer.
+pub fn starts_header(r: &NjeRecord) -> bool {
+    matches!(
+        r.srcb,
+        srcb::JOB_HEADER | srcb::DATASET_HEADER | srcb::JOB_TRAILER
+    ) && r
+        .data()
+        .is_ok_and(|d| d.get(3).is_some_and(|n| n & 0x7F == 0))
+}
+
 /// Where NJHGHOPS sits in the data of the first job header record: the
 /// 4-byte segment prefix, then the general section, field offset X'0E'
 /// `[Z p.18]`. Seen on DEARN's files (RSCS): segment `00CC 00 00`, section
